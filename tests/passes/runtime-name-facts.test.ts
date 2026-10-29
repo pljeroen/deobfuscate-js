@@ -285,6 +285,120 @@ describe("runtime name resolution", () => {
     const code=parser.generate(ast);record("predecessor-storage",{source,code,before:observe(source),after:observe(code)});
     expect(observe(code)).toEqual(observe(source));
   });
+
+  describe("Annex-B labelled function owner facts", () => {
+    const ownerRows = [
+      {id: "T-AL-RNF-P01", boundary: "BlockStatement", owner: "Program", labels: 1, source: "if(false){L:function g(){}}globalThis.answer=g;"},
+      {id: "T-AL-RNF-P02", boundary: "BlockStatement", owner: "Program", labels: 2, source: "if(false){L1:L2:function g(){}}globalThis.answer=g;"},
+      {id: "T-AL-RNF-P03", boundary: "BlockStatement", owner: "FunctionDeclaration", labels: 1, source: "function outer(){if(false){L:function g(){}}globalThis.answer=g;}outer();"},
+      {id: "T-AL-RNF-P04", boundary: "BlockStatement", owner: "FunctionDeclaration", labels: 2, source: "function outer(){if(false){L1:L2:function g(){}}globalThis.answer=g;}outer();"},
+      {id: "T-AL-RNF-P05", boundary: "SwitchCase", owner: "Program", labels: 1, source: "switch(0){case 1:L:function g(){}}globalThis.answer=g;"},
+      {id: "T-AL-RNF-P06", boundary: "SwitchCase", owner: "Program", labels: 2, source: "switch(0){case 1:L1:L2:function g(){}}globalThis.answer=g;"},
+      {id: "T-AL-RNF-P07", boundary: "SwitchCase", owner: "FunctionDeclaration", labels: 1, source: "function outer(){switch(0){case 1:L:function g(){}}globalThis.answer=g;}outer();"},
+      {id: "T-AL-RNF-P08", boundary: "SwitchCase", owner: "FunctionDeclaration", labels: 2, source: "function outer(){switch(0){case 1:L1:L2:function g(){}}globalThis.answer=g;}outer();"},
+    ] as const;
+
+    it.each(ownerRows)("$id records the exact $owner owner through $labels label(s) to $boundary", (row) => {
+      const ast = parser.parse(row.source);
+      let declaration: any;
+      let program: any;
+      babel.traverse(ast, {
+        Program(path: any) { program = path; },
+        FunctionDeclaration(path: any) { if (path.node.id?.name === "g") declaration = path; },
+      });
+      expect(declaration, row.id + " declaration").toBeDefined();
+      const owner = declaration.getFunctionParent() ?? program;
+      let boundary = declaration.parentPath;
+      let labels = 0;
+      while (boundary?.isLabeledStatement()) {
+        labels += 1;
+        boundary = boundary.parentPath;
+      }
+      const members = facts.runtimeNameFacts(ast).owners.get("g");
+      expect({
+        boundary: boundary?.node.type,
+        labels,
+        owner: owner?.node.type,
+        declaringBindingPresent: owner?.scope.getBinding("g") !== undefined,
+        memberCount: members?.size ?? 0,
+        exactOwner: members?.has(owner) ?? false,
+      }).toEqual({
+        boundary: row.boundary,
+        labels: row.labels,
+        owner: row.owner,
+        declaringBindingPresent: false,
+        memberCount: 1,
+        exactOwner: true,
+      });
+    });
+
+    const precisionRows = [
+      {id: "T-AL-RNF-N01", case: "direct Program label", source: "L:function g(){}globalThis.answer=g;", binding: true},
+      {id: "T-AL-RNF-N02", case: "direct function-body label", source: "function outer(){L:function g(){}globalThis.answer=g;}outer();", binding: true},
+      {id: "T-AL-RNF-N03", case: "strict Script", source: "function outer(){'use strict';if(false){L:function g(){}}}outer();", binding: null},
+      {id: "T-AL-RNF-N04", case: "Module", source: "export {};if(false){L:function g(){}}", binding: null},
+      {id: "T-AL-RNF-N05", case: "async declaration", source: "if(false){async function g(){}}", binding: null},
+      {id: "T-AL-RNF-N06", case: "generator declaration", source: "if(false){function* g(){}}", binding: null},
+      {id: "T-AL-RNF-N07", case: "first non-label parent is IfStatement", source: "if(false)L:function g(){}", binding: null},
+    ] as const;
+
+    it.each(precisionRows)("$id excludes $case from the fallback owner relation", (row) => {
+      const ast = parser.parse(row.source);
+      let declaration: any;
+      let program: any;
+      babel.traverse(ast, {
+        Program(path: any) { program = path; },
+        FunctionDeclaration(path: any) { if (path.node.id?.name === "g") declaration = path; },
+      });
+      expect(declaration, row.id + " declaration").toBeDefined();
+      const owner = declaration.getFunctionParent() ?? program;
+      const ownerEntry = facts.runtimeNameFacts(ast).owners.get("g");
+      expect(ownerEntry).toBeUndefined();
+      if (row.binding !== null) expect(owner.scope.getBinding("g") !== undefined).toBe(row.binding);
+    });
+
+    it.each([
+      {id: "T-AL-RNF-DIRECT-BLOCK", source: "if(false){function g(){}}", boundary: "BlockStatement"},
+      {id: "T-AL-RNF-DIRECT-SWITCH", source: "switch(0){case 1:function g(){}}", boundary: "SwitchCase"},
+    ])("$id preserves the existing zero-label $boundary owner fact", ({source}) => {
+      const ast = parser.parse(source);
+      let declaration: any;
+      let program: any;
+      babel.traverse(ast, {
+        Program(path: any) { program = path; },
+        FunctionDeclaration(path: any) { if (path.node.id?.name === "g") declaration = path; },
+      });
+      const owner = declaration?.getFunctionParent() ?? program;
+      expect(facts.runtimeNameFacts(ast).owners.get("g")?.has(owner)).toBe(true);
+    });
+
+    it("T-AL-RNF-I01 keeps same-spelled facts on exact owner objects", () => {
+      const ast = parser.parse("function left(){{L:function len(){return 5;}}}function right(){function len(){return 7;}return len;}left();right();");
+      const owners: Record<string, any> = {};
+      babel.traverse(ast, {FunctionDeclaration(path: any) {
+        if (["left", "right"].includes(path.node.id?.name)) owners[path.node.id.name] = path;
+      }});
+      const members = facts.runtimeNameFacts(ast).owners.get("len");
+      expect({left: members?.has(owners.left) ?? false, right: members?.has(owners.right) ?? false, size: members?.size ?? 0})
+        .toEqual({left: true, right: false, size: 1});
+    });
+
+    it.each([
+      {id: "T-AL-SR-P01", expectedName: "length_", source: "function left(){var _0xa=[1].length;{L:function len(){return 5;}}globalThis.answer=_0xa;}left();"},
+      {id: "T-AL-SR-I02", expectedName: "len", source: "function left(){{L:function len(){return 5;}}}function right(){var _0xa=[1].length;globalThis.answer=_0xa;}left();right();"},
+    ])("$id applies labelled-owner collision only inside the exact owner", ({source, expectedName}) => {
+      const before = observe(source);
+      const ast = parser.parse(source);
+      let binding: any;
+      babel.traverse(ast, {VariableDeclarator(path: any) {
+        if (path.node.id.type === "Identifier" && path.node.id.name === "_0xa") binding = path.scope.getBinding("_0xa");
+      }});
+      expect(binding).toBeDefined();
+      passes.semanticRename.run(ast, source);
+      const code = parser.generate(ast);
+      expect({name: binding.identifier.name, before, after: observe(code)}).toEqual({name: expectedName, before, after: before});
+    });
+  });
 });
 
 import vm from "node:vm";

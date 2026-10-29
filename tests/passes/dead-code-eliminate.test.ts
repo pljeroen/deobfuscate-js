@@ -1090,4 +1090,38 @@ describe("dead code elimination", () => {
       expect(actual).toEqual(expected);
     });
   });
+
+  describe("Annex-B labelled function retention", () => {
+    const rows = [
+      { id: "T-AL-DCE-P01", owner: "Program", boundary: "BlockStatement", labels: 1,
+        source: "if(false){L:function g(){}}globalThis.answer=g;" },
+      { id: "T-AL-DCE-P02", owner: "Program", boundary: "BlockStatement", labels: 2,
+        source: "if(false){L1:L2:function g(){}}globalThis.answer=g;" },
+      { id: "T-AL-DCE-P03", owner: "Program", boundary: "SwitchCase", labels: 1,
+        source: "switch(0){case 1:L:function g(){}}globalThis.answer=g;" },
+      { id: "T-AL-DCE-F01", owner: "function", boundary: "BlockStatement", labels: 1,
+        source: "function outer(){if(false){L:function g(){}}globalThis.answer=g;}outer();" },
+      { id: "T-AL-DCE-F02", owner: "function", boundary: "SwitchCase", labels: 2,
+        source: "function outer(){switch(0){case 1:L1:L2:function g(){}}globalThis.answer=g;}outer();" },
+    ] as const;
+
+    it.each(rows)("$id retains the $owner-owner declaration through $labels label(s) and $boundary", (row) => {
+      const expected = normal({ answer: present(undefined) });
+      const ast = parse(row.source);
+      let declaration: any;
+      let program: any;
+      traverse(ast, {
+        Program(path: any) { program = path; },
+        FunctionDeclaration(path: any) { if (path.node.id?.name === "g") declaration = path; },
+      });
+      const owner = declaration?.getFunctionParent() ?? program;
+      const transformed = dce(row.source);
+      expect(executeFresh(row.source, ["answer"]), row.id + " source").toEqual(expected);
+      expect({
+        exactOwner: runtimeNameFacts(ast).owners.get("g")?.has(owner) ?? false,
+        outcome: executeFresh(transformed, ["answer"]),
+        declarations: declarationCount(transformed, "g"),
+      }, row.id + " transformed").toEqual({ exactOwner: true, outcome: expected, declarations: 1 });
+    });
+  });
 });

@@ -2096,4 +2096,110 @@ describe("CX-02 selected dead-code branch scope preservation", () => {
     });
   });
 
+  describe("Annex-B labelled function owner production surfaces", () => {
+    const compositionRows = [
+      { id: "T-AL-COMP-P01", owner: "Program",
+        source: "if(false){L:function g(){}}globalThis.answer=g;" },
+      { id: "T-AL-COMP-F01", owner: "function",
+        source: "function outer(){if(false){L:function g(){}}globalThis.answer=g;}outer();" },
+    ] as const;
+
+    it.each(compositionRows)("$id preserves the $owner-owner witness through both production compositions", (row) => {
+      const expected = executeDeclarationInstantiation(row.source, ["answer"]);
+      const results = [
+        { layer: "safe", passes: safeASTPasses },
+        { layer: "all", passes: allASTPasses },
+      ].map(({ layer, passes }) => {
+        const result = runPipelineWithReport(row.source, passes, [formatPass]);
+        return {
+          layer,
+          outcome: executeDeclarationInstantiation(result.code, ["answer"]),
+          outputPresent: typeof result.code === "string",
+        };
+      });
+      expect(expected, row.id + " source").toEqual({
+        completion: "normal", errorName: null,
+        globals: { answer: declarationInstantiationValue(undefined) },
+      });
+      expect(results, row.id + " outputs").toEqual([
+        { layer: "safe", outcome: expected, outputPresent: true },
+        { layer: "all", outcome: expected, outputPresent: true },
+      ]);
+    });
+
+    it("T-AL-COMP-LISTS preserves imported pass-list identity, order, safety, and all three DCE positions", () => {
+      const indices = (passes: typeof allASTPasses): number[] => passes.flatMap(
+        (pass, index) => pass === deadCodeEliminatePass ? [index] : [],
+      );
+      expect({
+        allNames: allASTPasses.map((pass) => pass.name),
+        safeNames: safeASTPasses.map((pass) => pass.name),
+        allDceIndices: indices(allASTPasses),
+        safeDceIndices: indices(safeASTPasses),
+        safeFromImportedFilter: safeASTPasses.every((pass, index) =>
+          pass === allASTPasses.filter((candidate) => candidate.name !== "string-array")[index]),
+      }).toEqual({
+        allNames: [
+          "bundler-unpack", "constant-fold", "constant-propagate", "dead-code-eliminate",
+          "hex-decode", "string-array-static", "string-array", "control-flow-object",
+          "control-flow-unflatten", "constant-fold", "dead-code-eliminate", "anti-debug",
+          "constant-propagate", "dead-code-eliminate", "ast-simplify", "semantic-rename", "ast-rename",
+        ],
+        safeNames: [
+          "bundler-unpack", "constant-fold", "constant-propagate", "dead-code-eliminate",
+          "hex-decode", "string-array-static", "control-flow-object", "control-flow-unflatten",
+          "constant-fold", "dead-code-eliminate", "anti-debug", "constant-propagate",
+          "dead-code-eliminate", "ast-simplify", "semantic-rename", "ast-rename",
+        ],
+        allDceIndices: [3, 10, 13],
+        safeDceIndices: [3, 9, 12],
+        safeFromImportedFilter: true,
+      });
+    });
+
+    it.each([
+      { id: "T-AL-CLI-DEFAULT", mode: "default", unsafe: false },
+      { id: "T-AL-CLI-UNSAFE", mode: "--unsafe", unsafe: true },
+    ])("$id preserves the Program-owner witness through the real CLI $mode", ({ id, unsafe }) => {
+      const source = "if(false){L:function g(){}}globalThis.answer=g;";
+      const expected = executeDeclarationInstantiation(source, ["answer"]);
+      const result = runCli(source, unsafe);
+      expect({ signal: result.signal, status: result.status }, id + " process")
+        .toEqual({ signal: null, status: 0 });
+      expect(result.output, id + " output artifact").toBeDefined();
+      expect(executeDeclarationInstantiation(result.output ?? "", ["answer"]), id + " output semantics")
+        .toEqual(expected);
+    }, 120_000);
+
+    it("T-AL-WARN-01 separates recovered-parser warnings from completion and output semantics", () => {
+      const source = "if(false){L:function g(){}}globalThis.answer=g;";
+      const parsed = parseWithDiagnostics(source);
+      const pipeline = runPipelineWithReport(source, safeASTPasses, [formatPass]);
+      const cliResults = [false, true].map((unsafe) => ({ unsafe, result: runCli(source, unsafe) }));
+      const clean = [
+        "if(false){function g(){}}globalThis.answer=g;",
+        "switch(0){case 1:function g(){}}globalThis.answer=g;",
+      ].map((control) => runPipelineWithReport(control, safeASTPasses, [formatPass]).warnings);
+      const parseWarnings = pipeline.warnings.filter((warning) => warning.startsWith("Parse error (recovered):"));
+      const cliWarnings = cliResults.map(({ unsafe, result }) => ({
+        unsafe,
+        recovered: result.stderrLines.filter((line) => line.startsWith("WARNING: Parse error (recovered):")),
+        unsafeNotices: result.stderrLines.filter((line) => line === UNSAFE_NOTICE),
+        status: result.status,
+        signal: result.signal,
+        outputPresent: result.output !== undefined,
+      }));
+      expect({ recoveredErrors: parsed.recoveredErrors, parserWarnings: parsed.warnings.length,
+        pipelineRecoveredWarnings: parseWarnings.length, clean }).toEqual({
+        recoveredErrors: 1, parserWarnings: 1, pipelineRecoveredWarnings: 1, clean: [[], []],
+      });
+      expect(cliWarnings).toEqual([
+        { unsafe: false, recovered: [expect.stringMatching(/^WARNING: Parse error \(recovered\):/)],
+          unsafeNotices: [], status: 0, signal: null, outputPresent: true },
+        { unsafe: true, recovered: [expect.stringMatching(/^WARNING: Parse error \(recovered\):/)],
+          unsafeNotices: [UNSAFE_NOTICE], status: 0, signal: null, outputPresent: true },
+      ]);
+    }, 120_000);
+  });
+
 });
