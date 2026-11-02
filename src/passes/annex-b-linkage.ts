@@ -96,8 +96,10 @@ export function runtimeNameFacts(ast: File): RuntimeNameFacts {
     const { node, parentPath } = path;
     if (!node.id || node.async || node.generator || path.isInStrictMode()) continue;
     const owner = path.getFunctionParent() ?? program;
-    const boundary = parentPath.isSwitchCase()
-      || (parentPath.isBlockStatement() && (!owner.isFunction() || parentPath.node !== owner.node.body));
+    let boundaryPath = parentPath;
+    while (boundaryPath.isLabeledStatement()) boundaryPath = boundaryPath.parentPath;
+    const boundary = boundaryPath.isSwitchCase()
+      || (boundaryPath.isBlockStatement() && (!owner.isFunction() || boundaryPath.node !== owner.node.body));
     if (!boundary) continue;
     if (!owners.has(node.id.name)) owners.set(node.id.name, new Set());
     owners.get(node.id.name)!.add(owner);

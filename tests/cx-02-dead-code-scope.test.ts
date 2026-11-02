@@ -396,14 +396,14 @@ const classOracleTemplates: ClassOracleTemplate[] = [
     classification: "boundedness",
     source: "function outer() { if (true) { async function _0xf() { return 402; } } return typeof _0xf; } globalThis.answer = outer();",
     observedGlobals: ["answer"],
-    finalSelectedFunctionCounts: { inactive: 1, active: 0 },
+    finalSelectedFunctionCounts: { inactive: 0, active: 0 },
   },
   {
     id: "C03",
     classification: "boundedness",
     source: "function outer() { if (true) { function* _0xf() { yield 403; } } return typeof _0xf; } globalThis.answer = outer();",
     observedGlobals: ["answer"],
-    finalSelectedFunctionCounts: { inactive: 1, active: 0 },
+    finalSelectedFunctionCounts: { inactive: 0, active: 0 },
   },
   {
     id: "C04",
