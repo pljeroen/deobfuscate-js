@@ -115,6 +115,19 @@ Inlines variables assigned exactly once to a constant value, where the binding i
 - Constant array element access (`const arr = ["a","b"]; arr[0]` -> `"a"`)
 - Cross-branch `typeof` folding: when a variable is assigned the same type in both branches of an if/else, `typeof x` is folded to the type string (e.g., `"string"`, `"number"`, `"boolean"`)
 
+Evaluation order: a read is replaced only when it is proven to run after the initializer has run. Reads that are not proven are left unchanged, and the declaration they need is kept. The proven cases are:
+
+- reads in a later statement of the same statement list (block, function body, program, or one `switch` case), at any depth -- closures (functions, arrow functions, object and class members) qualify when they are created in that later statement, after the initializer
+- reads in a later declarator of the same declaration (`var a = 1, b = a`)
+- reads in the test, update or body of a `for` loop whose init declares the variable
+- reads inside a function declaration of the same list, which may be called before the declaration runs, but only when nothing from the start of the list until the declaration completes can run code or throw:
+  - no `with` statement encloses the declaration;
+  - every earlier statement of the list is empty, an import, a function declaration, or a declaration of plain names with a literal or no initializer; in a script, none of them is a `var` with an initializer outside any function, and none is a block-level function declaration outside any function;
+  - the declaration's own initializer, if any, is a literal, a literal array, or a name that is already initialized and is not a global property: a `var` or function declaration, unless it is global in a script (declared outside any function), a parameter or catch parameter read inside its own function or `catch` body, or a function expression's own name -- never a `let`, `const`, class or imported binding, which may be read before it is initialized;
+  - the list is not a `switch` case, and a module list has no exports
+
+A function declaration counts as created at the start of its block, not where it is called, so `f(); const x = 1; function f() { return x; }` keeps `return x`. An alias is replaced only when its target is a parameter, a catch parameter, a function or class expression name, an unmodified function declaration, or a declaration proven to run before the alias; imported bindings and script-level `var` targets are not replaced. `typeof` folding additionally requires each assignment to be a direct statement of its branch, and the `typeof` to come after the `if` statement and after any `= undefined` initializer. This is an ordering guarantee for these replacements only.
+
 #### Dead Code Eliminate
 
 Four sub-passes in sequence:

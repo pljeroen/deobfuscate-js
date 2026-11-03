@@ -39,12 +39,24 @@ describe("H01: scope-safe alias propagation", () => {
     const result = propagate(`
       const original = getSomething();
       const alias = original;
+      const inner = function () {
+        console.log(alias);
+      };
+    `);
+    // No shadowing, and the reader is created after the alias declarator —
+    // propagation to original is safe
+    expect(result).toContain("console.log(original)");
+
+    // The hoisted reader exists before the alias initializer runs, and
+    // getSomething() can call it first, so the read stays.
+    const hoisted = propagate(`
+      const original = getSomething();
+      const alias = original;
       function inner() {
         console.log(alias);
       }
     `);
-    // No shadowing — propagation to original is safe
-    expect(result).toContain("console.log(original)");
+    expect(hoisted).toContain("console.log(alias)");
   });
 
   it("does NOT propagate alias when target is shadowed via function param", () => {

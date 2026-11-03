@@ -93,7 +93,9 @@ describe("constant propagation", () => {
 
     it("does not propagate across function boundaries incorrectly", () => {
       const result = propagate("const x = 1; function f() { return x; }");
-      // This is actually safe to propagate — x is const and in outer scope
+      // Safe because of evaluation order, not scope alone: nothing before
+      // `const x = 1` can run code and f is a non-exported hoisted declaration,
+      // so every call of f runs after x is initialized
       expect(result).toContain("return 1");
     });
   });
