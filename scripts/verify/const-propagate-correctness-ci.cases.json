@@ -1,0 +1,383 @@
+{
+  "schema_version": "1.0",
+  "cases": [
+    {
+      "case_id": "CI-USING",
+      "source": "{using o={[Symbol.dispose](){}};o.constructor=function(){return function(){}};var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
+      "source_sha256": "ae4e14977750878b4de5635ddf6542c8b09a3dc54cd62eb8ca7cd377e8dc8c40",
+      "syntax_form": "using_script",
+      "extension": ".cjs",
+      "structural_expectations": {
+        "declaration": {
+          "parent": "VariableDeclaration",
+          "kind": "using",
+          "bindingKind": "const",
+          "id": "Identifier",
+          "owner": "Program"
+        },
+        "successor_rhs": {
+          "type": "Identifier",
+          "name": "value",
+          "value": null
+        }
+      },
+      "companion_id": "CI-COMP-PROGRAM",
+      "companion_source": "function strip(x){};{const o={};o.constructor=function(){return function(){}};strip(o);var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
+      "companion_sha256": "3acddc770109e500c345ca91ce6b9a820c1b3716302f1124c6da38a84a07682b",
+      "direct_contract_sha256": "afd89f29771d18085a415131df55235908cfe71cbff49a158e610f1489015da2",
+      "source_and_candidate_oracle": {
+        "completion": {
+          "kind": "normal",
+          "boundary": "synchronous classic-script evaluation and synchronous resource disposal"
+        },
+        "selected_globals": {
+          "answer": {
+            "presence": "present",
+            "type": "number",
+            "value": 1
+          },
+          "side": {
+            "presence": "absent"
+          }
+        },
+        "stdout": {
+          "encoding": "utf8",
+          "exact": ""
+        },
+        "stderr": {
+          "encoding": "utf8",
+          "exact": ""
+        },
+        "async_failure": {
+          "expected": "none"
+        }
+      },
+      "execution_envelope": {
+        "mechanism": "isolated_node_classic_script",
+        "materialization": "Exact source or generated Candidate bytes are loaded as one .cjs classic script in a fresh child process and realm.",
+        "observation_point": "Immediately after synchronous script evaluation and synchronous resource disposal return normally.",
+        "settlement_policy": "No Promise or microtask settlement is permitted or needed; a pending async resource is an envelope violation.",
+        "timeout_milliseconds": 5000,
+        "cleanup": "Terminate the child process group and discard its realm, capture channel, and per-run temporary directory; cleanup failure blocks DIRECT."
+      },
+      "candidate_equality_rule": "Candidate must complete in the same envelope and its normalized completion, selected globals, stdout, stderr, and async-failure observation must deep-equal both the source observation and this row's oracle.",
+      "capability_binding": {
+        "probe_id": "C-01-HOST-CHECK",
+        "fixture_sha256": "ae4e14977750878b4de5635ddf6542c8b09a3dc54cd62eb8ca7cd377e8dc8c40",
+        "materialized_path": "<job-artifact-dir>/fixtures/CI-USING.ae4e14977750878b4de5635ddf6542c8b09a3dc54cd62eb8ca7cd377e8dc8c40.cjs",
+        "argv": [
+          "node",
+          "--check",
+          "<job-artifact-dir>/fixtures/CI-USING.ae4e14977750878b4de5635ddf6542c8b09a3dc54cd62eb8ca7cd377e8dc8c40.cjs"
+        ],
+        "decision": "Exit status 0 with empty stderr means DIRECT_REQUIRED. Exit status 1 with a stderr line that begins with 'SyntaxError: ' means DIRECT_UNSUPPORTED. Every other result, including a signal, a timeout or exit 1 without such a line, is BLOCKED."
+      },
+      "companion_contract_sha256": "1660bb99439eda36904947fc6b90ddc389adaa471bd5ed860c62e4ee0bf31a4f"
+    },
+    {
+      "case_id": "CI-USING-POISONED",
+      "source": "function strip(x){}{using o={[Symbol.dispose](){}};o.constructor=function(){return function(){}};strip(o);var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
+      "source_sha256": "93ce98b60eb33beff4cd76af35d200952a40c9658397fc7e60875372aafe7f58",
+      "syntax_form": "using_script",
+      "extension": ".cjs",
+      "structural_expectations": {
+        "declaration": {
+          "parent": "VariableDeclaration",
+          "kind": "using",
+          "bindingKind": "const",
+          "id": "Identifier",
+          "owner": "Program"
+        },
+        "successor_rhs": {
+          "type": "Identifier",
+          "name": "value",
+          "value": null
+        }
+      },
+      "companion_id": "CI-COMP-PROGRAM",
+      "companion_source": "function strip(x){};{const o={};o.constructor=function(){return function(){}};strip(o);var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
+      "companion_sha256": "3acddc770109e500c345ca91ce6b9a820c1b3716302f1124c6da38a84a07682b",
+      "direct_contract_sha256": "a3fdf4c06ec301a891cad5ad72af8d93f90cee387a23694b64cac57afc3fb034",
+      "source_and_candidate_oracle": {
+        "completion": {
+          "kind": "normal",
+          "boundary": "synchronous classic-script evaluation and synchronous resource disposal"
+        },
+        "selected_globals": {
+          "answer": {
+            "presence": "present",
+            "type": "number",
+            "value": 1
+          },
+          "side": {
+            "presence": "absent"
+          }
+        },
+        "stdout": {
+          "encoding": "utf8",
+          "exact": ""
+        },
+        "stderr": {
+          "encoding": "utf8",
+          "exact": ""
+        },
+        "async_failure": {
+          "expected": "none"
+        }
+      },
+      "execution_envelope": {
+        "mechanism": "isolated_node_classic_script",
+        "materialization": "Exact source or generated Candidate bytes are loaded as one .cjs classic script in a fresh child process and realm.",
+        "observation_point": "Immediately after synchronous script evaluation and synchronous resource disposal return normally.",
+        "settlement_policy": "No Promise or microtask settlement is permitted or needed; a pending async resource is an envelope violation.",
+        "timeout_milliseconds": 5000,
+        "cleanup": "Terminate the child process group and discard its realm, capture channel, and per-run temporary directory; cleanup failure blocks DIRECT."
+      },
+      "candidate_equality_rule": "Candidate must complete in the same envelope and its normalized completion, selected globals, stdout, stderr, and async-failure observation must deep-equal both the source observation and this row's oracle.",
+      "capability_binding": {
+        "probe_id": "C-01-HOST-CHECK",
+        "fixture_sha256": "93ce98b60eb33beff4cd76af35d200952a40c9658397fc7e60875372aafe7f58",
+        "materialized_path": "<job-artifact-dir>/fixtures/CI-USING-POISONED.93ce98b60eb33beff4cd76af35d200952a40c9658397fc7e60875372aafe7f58.cjs",
+        "argv": [
+          "node",
+          "--check",
+          "<job-artifact-dir>/fixtures/CI-USING-POISONED.93ce98b60eb33beff4cd76af35d200952a40c9658397fc7e60875372aafe7f58.cjs"
+        ],
+        "decision": "Exit status 0 with empty stderr means DIRECT_REQUIRED. Exit status 1 with a stderr line that begins with 'SyntaxError: ' means DIRECT_UNSUPPORTED. Every other result, including a signal, a timeout or exit 1 without such a line, is BLOCKED."
+      },
+      "companion_contract_sha256": "1660bb99439eda36904947fc6b90ddc389adaa471bd5ed860c62e4ee0bf31a4f"
+    },
+    {
+      "case_id": "CI-AWAIT-USING-ASYNC",
+      "source": "var value=1;async function run(){await using o={[Symbol.asyncDispose](){}};o.constructor=function(){return function(){}};o.constructor(\"value=2\")();}run();globalThis.answer=value;",
+      "source_sha256": "d42ad0cfdd9b5d1e9526c442d9f9b02e0797e191db30485869d15e7f6cd9a9e3",
+      "syntax_form": "await_using_script",
+      "extension": ".cjs",
+      "structural_expectations": {
+        "declaration": {
+          "parent": "VariableDeclaration",
+          "kind": "await using",
+          "bindingKind": "const",
+          "id": "Identifier",
+          "owner": "FunctionDeclaration"
+        },
+        "successor_rhs": {
+          "type": "Identifier",
+          "name": "value",
+          "value": null
+        }
+      },
+      "companion_id": "CI-COMP-FUNCTION",
+      "companion_source": "function strip(x){};var value=1;function run(){const o={};o.constructor=function(){return function(){}};strip(o);o.constructor(\"value=2\")();}run();globalThis.answer=value;",
+      "companion_sha256": "8bfb799a5e52dc27a2ffc2b705f9f3d7afbe5f2ff395003226f0a976a3651828",
+      "direct_contract_sha256": "00a8d13184bc3d41bedff646780cc3a0c39770f249991013bceef9bb0ca72aed",
+      "source_and_candidate_oracle": {
+        "completion": {
+          "kind": "normal",
+          "boundary": "classic-script evaluation plus fulfilled captured run Promise"
+        },
+        "selected_globals": {
+          "answer": {
+            "presence": "present",
+            "type": "number",
+            "value": 1
+          },
+          "side": {
+            "presence": "absent"
+          }
+        },
+        "stdout": {
+          "encoding": "utf8",
+          "exact": ""
+        },
+        "stderr": {
+          "encoding": "utf8",
+          "exact": ""
+        },
+        "async_failure": {
+          "expected": "none"
+        }
+      },
+      "execution_envelope": {
+        "mechanism": "isolated_node_classic_script_with_returned_promise_capture",
+        "materialization": "Parse the exact hash-verified source or Candidate as a classic script and replace only the unique top-level `run()` ExpressionStatement with `globalThis.__cpci_direct_promise = run()`; any absent or non-unique match is BLOCKED. No other source bytes or AST nodes may change.",
+        "observation_point": "After synchronous script evaluation, fulfillment of the captured returned Promise, and one additional microtask checkpoint; then read answer and side.",
+        "settlement_policy": "Require `globalThis.__cpci_direct_promise` to be a Promise, await `Promise.resolve(globalThis.__cpci_direct_promise)`, then await one `queueMicrotask` checkpoint. Rejection, an unhandled rejection, a missing or non-Promise capture, or timeout is an async failure and fails DIRECT.",
+        "timeout_milliseconds": 5000,
+        "cleanup": "Remove capture globals and rejection handlers, terminate the child process group, and discard its realm, channels, and per-run temporary directory; cleanup failure blocks DIRECT."
+      },
+      "candidate_equality_rule": "Candidate must use the identical capture adapter and envelope; its normalized completion, Promise settlement, selected globals, stdout, stderr, and async-failure observation must deep-equal both source and this row's oracle.",
+      "capability_binding": {
+        "probe_id": "C-01-HOST-CHECK",
+        "fixture_sha256": "d42ad0cfdd9b5d1e9526c442d9f9b02e0797e191db30485869d15e7f6cd9a9e3",
+        "materialized_path": "<job-artifact-dir>/fixtures/CI-AWAIT-USING-ASYNC.d42ad0cfdd9b5d1e9526c442d9f9b02e0797e191db30485869d15e7f6cd9a9e3.cjs",
+        "argv": [
+          "node",
+          "--check",
+          "<job-artifact-dir>/fixtures/CI-AWAIT-USING-ASYNC.d42ad0cfdd9b5d1e9526c442d9f9b02e0797e191db30485869d15e7f6cd9a9e3.cjs"
+        ],
+        "decision": "Exit status 0 with empty stderr means DIRECT_REQUIRED. Exit status 1 with a stderr line that begins with 'SyntaxError: ' means DIRECT_UNSUPPORTED. Every other result, including a signal, a timeout or exit 1 without such a line, is BLOCKED."
+      },
+      "companion_contract_sha256": "7056c9f24c136b1fc83ea909cb5f50b571e0c7305902c48d5bc2331424a349f4"
+    },
+    {
+      "case_id": "CI-AWAIT-USING-MODULE",
+      "source": "export {};{await using o={[Symbol.asyncDispose](){}};o.constructor=function(){return function(){}};var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
+      "source_sha256": "0f8fbfbec5377ed12a18249b730d5fdb58b30610233fbeca0a841fd5daae54c8",
+      "syntax_form": "await_using_module",
+      "extension": ".mjs",
+      "structural_expectations": {
+        "declaration": {
+          "parent": "VariableDeclaration",
+          "kind": "await using",
+          "bindingKind": "const",
+          "id": "Identifier",
+          "owner": "Program"
+        },
+        "successor_rhs": {
+          "type": "NumericLiteral",
+          "name": null,
+          "value": 1
+        }
+      },
+      "companion_id": "CI-COMP-PROGRAM",
+      "companion_source": "function strip(x){};{const o={};o.constructor=function(){return function(){}};strip(o);var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
+      "companion_sha256": "3acddc770109e500c345ca91ce6b9a820c1b3716302f1124c6da38a84a07682b",
+      "direct_contract_sha256": "79967f3732b7c41f92c43c0602d1f388eeb0b271b8790846cb6aa0e95ce7e2cb",
+      "source_and_candidate_oracle": {
+        "completion": {
+          "kind": "normal",
+          "boundary": "fulfilled ESM evaluation including top-level await and async resource disposal"
+        },
+        "selected_globals": {
+          "answer": {
+            "presence": "present",
+            "type": "number",
+            "value": 1
+          },
+          "side": {
+            "presence": "absent"
+          }
+        },
+        "stdout": {
+          "encoding": "utf8",
+          "exact": ""
+        },
+        "stderr": {
+          "encoding": "utf8",
+          "exact": ""
+        },
+        "async_failure": {
+          "expected": "none"
+        }
+      },
+      "execution_envelope": {
+        "mechanism": "isolated_node_esm_dynamic_import_with_top_level_await",
+        "materialization": "Write the exact hash-verified source or generated Candidate bytes unchanged to a fresh .mjs file. A fixed .mjs observer imports that exact file by file URL and records observations through a dedicated evidence channel that is excluded from program stdout and stderr.",
+        "observation_point": "After the dynamic-import Promise fulfills, including all top-level-await evaluation and async resource disposal, and after one additional microtask checkpoint; then read answer and side.",
+        "settlement_policy": "Await `import(fixtureFileUrl)`, then await one `queueMicrotask` checkpoint. Module-evaluation rejection, unhandled rejection, unresolved top-level await, or timeout is an async failure and fails DIRECT.",
+        "timeout_milliseconds": 5000,
+        "cleanup": "Remove evidence channels, terminate the child process group, clear its global state, and remove wrapper, fixture, result, and per-run temporary files; cleanup failure blocks DIRECT."
+      },
+      "candidate_equality_rule": "Candidate must use the identical ESM observer and envelope; its normalized module completion, selected globals, stdout, stderr, and async-failure observation must deep-equal both source and this row's oracle.",
+      "capability_binding": {
+        "probe_id": "C-01-HOST-CHECK",
+        "fixture_sha256": "0f8fbfbec5377ed12a18249b730d5fdb58b30610233fbeca0a841fd5daae54c8",
+        "materialized_path": "<job-artifact-dir>/fixtures/CI-AWAIT-USING-MODULE.0f8fbfbec5377ed12a18249b730d5fdb58b30610233fbeca0a841fd5daae54c8.mjs",
+        "argv": [
+          "node",
+          "--check",
+          "<job-artifact-dir>/fixtures/CI-AWAIT-USING-MODULE.0f8fbfbec5377ed12a18249b730d5fdb58b30610233fbeca0a841fd5daae54c8.mjs"
+        ],
+        "decision": "Exit status 0 with empty stderr means DIRECT_REQUIRED. Exit status 1 with a stderr line that begins with 'SyntaxError: ' means DIRECT_UNSUPPORTED. Every other result, including a signal, a timeout or exit 1 without such a line, is BLOCKED."
+      },
+      "companion_contract_sha256": "1660bb99439eda36904947fc6b90ddc389adaa471bd5ed860c62e4ee0bf31a4f"
+    }
+  ],
+  "companions": [
+    {
+      "companion_id": "CI-COMP-PROGRAM",
+      "source": "function strip(x){};{const o={};o.constructor=function(){return function(){}};strip(o);var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
+      "source_sha256": "3acddc770109e500c345ca91ce6b9a820c1b3716302f1124c6da38a84a07682b",
+      "owner": "Program",
+      "declaration_kind": "const",
+      "expected_successor_rhs": "Identifier(value)",
+      "source_and_candidate_oracle": {
+        "completion": {
+          "kind": "normal",
+          "boundary": "synchronous classic-script evaluation"
+        },
+        "selected_globals": {
+          "answer": {
+            "presence": "present",
+            "type": "number",
+            "value": 1
+          }
+        },
+        "stdout": {
+          "encoding": "utf8",
+          "exact": ""
+        },
+        "stderr": {
+          "encoding": "utf8",
+          "exact": ""
+        },
+        "async_failure": {
+          "expected": "none"
+        }
+      },
+      "execution_envelope": {
+        "mechanism": "isolated_node_classic_script",
+        "materialization": "Exact companion source or generated Candidate bytes are loaded as one .cjs classic script in a fresh child process and realm.",
+        "observation_point": "Immediately after synchronous script evaluation returns normally.",
+        "settlement_policy": "No Promise or microtask settlement is permitted or needed.",
+        "timeout_milliseconds": 5000,
+        "cleanup": "Terminate the child process group and discard its realm, capture channel and per-run temporary directory; cleanup failure blocks COMPANION."
+      },
+      "candidate_equality_rule": "Candidate must complete in the same envelope and its normalized completion, selected globals, stdout, stderr and async-failure observation must deep-equal both the source observation and this companion's oracle.",
+      "companion_contract_sha256": "1660bb99439eda36904947fc6b90ddc389adaa471bd5ed860c62e4ee0bf31a4f"
+    },
+    {
+      "companion_id": "CI-COMP-FUNCTION",
+      "source": "function strip(x){};var value=1;function run(){const o={};o.constructor=function(){return function(){}};strip(o);o.constructor(\"value=2\")();}run();globalThis.answer=value;",
+      "source_sha256": "8bfb799a5e52dc27a2ffc2b705f9f3d7afbe5f2ff395003226f0a976a3651828",
+      "owner": "FunctionDeclaration",
+      "declaration_kind": "const",
+      "expected_successor_rhs": "Identifier(value)",
+      "source_and_candidate_oracle": {
+        "completion": {
+          "kind": "normal",
+          "boundary": "synchronous classic-script evaluation"
+        },
+        "selected_globals": {
+          "answer": {
+            "presence": "present",
+            "type": "number",
+            "value": 1
+          }
+        },
+        "stdout": {
+          "encoding": "utf8",
+          "exact": ""
+        },
+        "stderr": {
+          "encoding": "utf8",
+          "exact": ""
+        },
+        "async_failure": {
+          "expected": "none"
+        }
+      },
+      "execution_envelope": {
+        "mechanism": "isolated_node_classic_script",
+        "materialization": "Exact companion source or generated Candidate bytes are loaded as one .cjs classic script in a fresh child process and realm.",
+        "observation_point": "Immediately after synchronous script evaluation returns normally.",
+        "settlement_policy": "No Promise or microtask settlement is permitted or needed.",
+        "timeout_milliseconds": 5000,
+        "cleanup": "Terminate the child process group and discard its realm, capture channel and per-run temporary directory; cleanup failure blocks COMPANION."
+      },
+      "candidate_equality_rule": "Candidate must complete in the same envelope and its normalized completion, selected globals, stdout, stderr and async-failure observation must deep-equal both the source observation and this companion's oracle.",
+      "companion_contract_sha256": "7056c9f24c136b1fc83ea909cb5f50b571e0c7305902c48d5bc2331424a349f4"
+    }
+  ]
+}

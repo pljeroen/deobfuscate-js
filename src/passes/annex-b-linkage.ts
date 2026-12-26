@@ -10,6 +10,7 @@ export type RuntimeNameFacts = Readonly<{
   dynamicLookup(site: any, name: string): boolean;
   intrinsicAt(site: any, name: string): boolean;
   intrinsicReadsSafe(site: any): boolean;
+  arrayIntrinsicsUnmodified(site: any): boolean;
   evaluationSafe(site: any): boolean;
   renameUnavailable(binding: any, name: string): boolean;
   possibleDirectEval(callee: t.Node, site: any): boolean;
@@ -58,13 +59,15 @@ export function runtimeNameFacts(ast: File): RuntimeNameFacts {
   let program: any;
   traverse(ast, { enter(path: any) { paths.push(path); if (path.isProgram()) program = path; } });
   const script = ast.program.sourceType !== "module" || ((ast as any).errors?.length ?? 0) > 0;
+  const markWrite = (binding: any): void => {
+    if (!binding) return;
+    written.add(binding);
+    if (binding.kind !== "const") cellWrites.add(binding);
+  };
   const mark = (binding: any, write = true): void => {
     if (!binding) return;
     observed.add(binding);
-    if (write) {
-      written.add(binding);
-      if (binding.kind !== "const") cellWrites.add(binding);
-    }
+    if (write) markWrite(binding);
   };
   const under = (site: any, ancestor: any): boolean => {
     for (let p = site; p; p = p.parentPath) if (p === ancestor) return true;
@@ -110,6 +113,32 @@ export function runtimeNameFacts(ast: File): RuntimeNameFacts {
     mark(binding);
   }
 
+  // Babel models Annex-B catch-parameter `var` redeclarations as declarations,
+  // not as writes to the catch binding. Runtime evaluation does write when the
+  // declarator has an initializer, and a ForIn/ForOf `var` ForBinding writes on
+  // every iteration even though its VariableDeclarator has no initializer.
+  // Keep this normalization on the shared runtime-name fact surface so every
+  // consumer sees the same binding-identity fact.
+  for (const catchPath of paths) {
+    if (!catchPath.isCatchClause() || !catchPath.node.param) continue;
+    const catchNames = new Set(Object.keys(t.getBindingIdentifiers(catchPath.node.param)));
+    catchPath.get("body").traverse({
+      VariableDeclarator(path: any) {
+        if (path.parentPath?.node.kind !== "var") return;
+        const declaration = path.parentPath;
+        const loop = declaration.parentPath;
+        const iterationBinding = (loop?.isForInStatement() || loop?.isForOfStatement())
+          && loop.node.left === declaration.node;
+        if (!path.node.init && !iterationBinding) return;
+        for (const name of Object.keys(t.getBindingIdentifiers(path.node.id))) {
+          if (!catchNames.has(name)) continue;
+          const binding = path.scope.getBinding(name);
+          if (binding?.path === catchPath) markWrite(binding);
+        }
+      },
+    });
+  }
+
   const isWriteTarget = (site: any): boolean => {
     let position = site;
     for (let parent = position.parentPath; parent; parent = position.parentPath) {
@@ -125,6 +154,125 @@ export function runtimeNameFacts(ast: File): RuntimeNameFacts {
       position = parent;
     }
     return false;
+  };
+
+  const directConstInitializer = (site: any): any => {
+    if (!site.isIdentifier()) return null;
+    const binding = site.scope.getBinding(site.node.name);
+    if (!binding || binding.kind !== "const" || binding.constantViolations.length !== 0
+      || !binding.path.isVariableDeclarator() || binding.path.node.id !== binding.identifier
+      || !t.isIdentifier(binding.path.node.id, { name: site.node.name })) return null;
+    return binding.path.node.init;
+  };
+  const literalArray = (site: any): boolean => {
+    const init = directConstInitializer(site);
+    return t.isArrayExpression(init) && init.elements.length > 0 && init.elements.every((element: any) =>
+      t.isNumericLiteral(element) || t.isStringLiteral(element) || t.isBooleanLiteral(element)
+      || t.isNullLiteral(element) || t.isIdentifier(element, { name: "undefined" }));
+  };
+  const arrayMethods = new Set(["reverse", "sort", "shift", "unshift", "push", "pop", "splice", "fill", "copyWithin",
+    "at", "includes", "indexOf", "lastIndexOf", "join", "slice", "concat", "keys", "values", "entries",
+    "every", "filter", "find", "findIndex", "flatMap", "forEach", "map", "reduce", "reduceRight", "some"]);
+  const localCallable = (site: any): boolean => {
+    if (!site.isIdentifier()) return false;
+    const binding = site.scope.getBinding(site.node.name);
+    if (!binding || binding.constantViolations.length !== 0 || written.has(binding) || linked.has(binding)
+      || dynamicLookup(site, site.node.name)) return false;
+    if (binding.path.isFunctionDeclaration() || binding.path.isClassDeclaration()) return true;
+    const init = directConstInitializer(site);
+    return t.isFunctionExpression(init) || t.isArrowFunctionExpression(init) || t.isClassExpression(init);
+  };
+  const primitive = (site: any, seen = new Set<any>()): boolean => {
+    if (!site?.node || seen.has(site.node)) return false;
+    const next = new Set(seen); next.add(site.node);
+    if (site.isNumericLiteral() || site.isStringLiteral() || site.isBooleanLiteral() || site.isNullLiteral() || site.isBigIntLiteral()) return true;
+    if (site.isIdentifier()) {
+      if (["undefined", "NaN", "Infinity"].includes(site.node.name) && !site.scope.getBinding(site.node.name)) return true;
+      const binding = site.scope.getBinding(site.node.name);
+      if (!binding || binding.constantViolations.length || written.has(binding)) return false;
+      if (binding.kind === "param") {
+        const callback = binding.path.findParent((path: any) => path.isFunction());
+        const call = callback?.parentPath;
+        return !!call?.isCallExpression() && call.node.arguments[0] === callback.node
+          && call.get("callee").isMemberExpression() && literalArray(call.get("callee.object"))
+          && arrayMethods.has(call.node.callee.property.name);
+      }
+      return binding.path.isVariableDeclarator() && binding.path.node.id === binding.identifier
+        && primitive(binding.path.get("init"), next);
+    }
+    if (site.isUnaryExpression()) return ["void", "typeof", "!"].includes(site.node.operator)
+      || primitive(site.get("argument"), next);
+    if (site.isBinaryExpression()) return primitive(site.get("left"), next) && primitive(site.get("right"), next);
+    if (site.isConditionalExpression()) return primitive(site.get("consequent"), next) && primitive(site.get("alternate"), next);
+    if (site.isMemberExpression() && literalArray(site.get("object"))) {
+      const key = propertyName(site.node.property, site.node.computed);
+      return key === "length" || (key !== null && /^(?:0|[1-9]\d*)$/.test(key));
+    }
+    return false;
+  };
+  const ordinaryReceiver = (site: any): boolean => {
+    if (site.isIdentifier()) {
+      const init = directConstInitializer(site);
+      return t.isObjectExpression(init) || t.isArrayExpression(init);
+    }
+    return site.isNewExpression() && localCallable(site.get("callee"));
+  };
+  const closedIntrinsicSite = (path: any): boolean => {
+    if (path.isMemberExpression() || path.isOptionalMemberExpression()) {
+      const object = path.get("object");
+      const key = propertyName(path.node.property, path.node.computed);
+      if (isWriteTarget(path)) {
+        if (key === null || key === "__proto__") return false;
+        if (object.isIdentifier({ name: "globalThis" }) && !object.scope.getBinding("globalThis")) return true;
+        const init = directConstInitializer(object);
+        if (t.isArrayExpression(init) && key !== "length" && !/^(?:0|[1-9]\d*)$/.test(key)) return false;
+        return t.isObjectExpression(init) || t.isArrayExpression(init);
+      }
+      if (key === "constructor" || key === "__proto__") return false;
+      if (path.node.computed && !(literalArray(object) && key !== null && /^(?:0|[1-9]\d*)$/.test(key))) return false;
+      return ordinaryReceiver(object);
+    }
+    if (path.isCallExpression() || path.isNewExpression() || path.isOptionalCallExpression() || path.isTaggedTemplateExpression()) {
+      const callee = path.get(path.isTaggedTemplateExpression() ? "tag" : "callee");
+      const local = localCallable(callee);
+      const intrinsic = !path.isNewExpression() && !path.isTaggedTemplateExpression()
+        && callee.isMemberExpression() && !callee.node.computed && literalArray(callee.get("object"))
+        && t.isIdentifier(callee.node.property) && arrayMethods.has(callee.node.property.name);
+      if (!local && !intrinsic) return false;
+      return path.get(path.isTaggedTemplateExpression() ? "quasi.expressions" : "arguments").every((argument: any) =>
+        argument.isFunctionExpression() || argument.isArrowFunctionExpression() || localCallable(argument) || primitive(argument));
+    }
+    if (path.isClass() && path.node.superClass && !t.isNullLiteral(path.node.superClass)
+      && !localCallable(path.get("superClass"))) return false;
+    if (path.isObjectProperty() && path.parentPath.isObjectPattern())
+      return !path.node.computed && !["constructor", "__proto__"].includes(propertyName(path.node.key, false) ?? "");
+    if ((path.isObjectProperty() || path.isObjectMethod()) && path.parentPath.isObjectExpression())
+      return !path.node.computed && propertyName(path.node.key, false) !== "__proto__";
+    if (path.isSpreadElement()) return false;
+    if (path.isForOfStatement()) {
+      if (path.node.await) return false;
+      const right = path.get("right");
+      if (!(literalArray(right) || (right.isArrayExpression() && right.get("elements").every((element: any) => primitive(element))))) return false;
+    }
+    if (path.isWithStatement() || path.isImportDeclaration() || path.isExportAllDeclaration()
+      || (path.isExportNamedDeclaration() && path.node.source) || path.node.type === "ImportExpression"
+      || path.isImport() || (path.isAwaitExpression() && !path.getFunctionParent())) return false;
+    if (path.isReferencedIdentifier()) {
+      const name = path.node.name;
+      if (["eval", "Function"].includes(name) || dynamicLookup(path, name)) return false;
+      if (!path.scope.getBinding(name)) {
+        const parent = path.parentPath;
+        return ["undefined", "NaN", "Infinity"].includes(name)
+          || (name === "globalThis" && (parent.isMemberExpression() || parent.isOptionalMemberExpression())
+            && parent.node.object === path.node && isWriteTarget(parent)
+            && propertyName(parent.node.property, parent.node.computed) !== null);
+      }
+    }
+    if (path.isBinaryExpression() && !["===", "!=="].includes(path.node.operator))
+      return primitive(path.get("left")) && primitive(path.get("right"));
+    if (path.isUnaryExpression() && ["+", "-", "~"].includes(path.node.operator)) return primitive(path.get("argument"));
+    if (path.isTemplateLiteral()) return path.get("expressions").every((expression: any) => primitive(expression));
+    return true;
   };
   const mutatesValue = (site: any): boolean => {
     let position = site;
@@ -605,6 +753,10 @@ export function runtimeNameFacts(ast: File): RuntimeNameFacts {
   };
   const intrinsicReadsSafe = (site: any): boolean => visitReads(site, (path: any) =>
     !["undefined", "NaN", "Infinity"].includes(path.node.name) || intrinsicAt(path, path.node.name));
+  const arrayIntrinsicsUntouched = paths.every(closedIntrinsicSite);
+  const arrayIntrinsicsUnmodified = (site: any): boolean => arrayIntrinsicsUntouched
+    && !globalDynamic && !withLookup(site, "Array")
+    && ["Array", "Object", "Reflect", "Symbol"].every(name => intrinsicAt(site, name));
   const evaluationSafe = (site: any, seen = new Set<any>()): boolean => visitReads(site, (path: any) => {
     const name = path.node.name;
     if (dynamicLookup(path, name)) return false;
@@ -640,6 +792,6 @@ export function runtimeNameFacts(ast: File): RuntimeNameFacts {
     linked: readonlySet(linked),
     owners: readonlyMap([...owners].map(([name, values]) => [name, readonlySet(values)] as const)),
     observed: (binding: any) => observed.has(binding), written: (binding: any) => written.has(binding),
-    dynamicLookup, intrinsicAt, intrinsicReadsSafe, evaluationSafe, renameUnavailable, possibleDirectEval, wouldCreateDirectEval,
+    dynamicLookup, intrinsicAt, intrinsicReadsSafe, arrayIntrinsicsUnmodified, evaluationSafe, renameUnavailable, possibleDirectEval, wouldCreateDirectEval,
   });
 }

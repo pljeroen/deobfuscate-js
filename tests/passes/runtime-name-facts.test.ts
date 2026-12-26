@@ -1,4 +1,6 @@
 import {spawnSync} from "node:child_process";
+import {mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
+import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {pathToFileURL} from "node:url";
 import {describe, expect, it} from "vitest";
@@ -171,6 +173,124 @@ describe("runtime name resolution", () => {
       {id:"array-write",source:'function probe(){const values=[1];eval("values[0]=42");answer=values[0];}probe();',answer:42},
       {id:"with-destination",source:'const value=undefined;with({undefined:7}){answer=value;}',answer:undefined},
     ]);
+  });
+
+  it("reads of var and let literal arrays keep a value that another route can change", () => {
+    preserve("array-declaration-kind", "constantPropagate", [
+      {id:"script-var-sloppy-this",source:'var values=[5,6];function probe(){this.values=[9];}probe.call(null);answer=values[0];',answer:9},
+      {id:"script-var-in-block",source:'{var values=[5,6];(function(){this.values=[9];}).call(null);answer=values[0];}',answer:9},
+      {id:"script-let-callback-eval",source:'let values=[5,6];[1].forEach(function(){this.eval("values=[9]");});answer=values[0];',answer:9},
+      {id:"local-var-redeclared",source:'function probe(){var values=[5,6];var values=[9];return values[0];}answer=probe();',answer:9},
+      {id:"local-var-direct-eval",source:'function probe(){var values=[5,6];(()=>eval("values=[9]"))();return values[0];}answer=probe();',answer:9},
+    ]);
+  });
+
+  it("folds of literal arrays keep the meaning of names, directives, octal text and module exports", async () => {
+    const surroundings = [
+      {id:"let-stops-block-function",source:'function probe(){var values=1;{let values=[5,6];{function values(){}}answer=values[0];}answer=[answer,typeof values];}probe();',answer:[5,"number"]},
+      {id:"const-stops-block-function",source:'function probe(){var values=1;{const values=[5,6];{function values(){}}answer=values[0];}answer=[answer,typeof values];}probe();',answer:[5,"number"]},
+      {id:"let-around-inner-let",source:'function probe(){var values=1;{let values=[5,6];{let values=2;{function values(){}}}answer=values[0];}answer=[answer,typeof values];}probe();',answer:[5,"number"]},
+      {id:"write-beside-branch-function",source:'function probe(){let values=[5,6];{if(globalThis)function values(){}values[0]=9;}return values[0];}answer=probe();',answer:9},
+      {id:"branch-function-in-inner-function",source:'function probe(){let values=[5,6];return (function(){{if(1)function values(){}}return typeof values[1];})();}answer=probe();',answer:"undefined"},
+      {id:"branch-function-in-catch",source:'function probe(){let values=[5,6];return (function(){try{throw 7;}catch(values){{if(1)function values(){}}}return typeof values[1];})();}answer=probe();',answer:"undefined"},
+      {id:"stopped-function-in-inner-function",source:'function probe(){const values=[5,6];return (function(){{let values=7;{if(1)function values(){}}}return typeof values[1];})();}answer=probe();',answer:"number"},
+      {id:"string-after-declaration",source:'(function(){let values=[5,6];"use strict";answer=[values[0],this===undefined];})();',answer:[5,false]},
+      {id:"string-in-reading-function",source:'(function(){let values=[5,6];(function(){const unused=values[0];"use strict";answer=this===undefined;})();})();',answer:false},
+      {id:"read-as-statement",source:'(function(){let values=["use strict"];values[0];answer=this===undefined;})();',answer:false},
+      {id:"octal-text-in-class",source:'(function(){let values=[010,"\\101"];class Reader{static x=globalThis.answer=[values[0],values[1]];}})();',answer:[8,"A"]},
+      {id:"string-from-array-in-class",source:'class Reader{static read(...rest){let values=["use strict",6];values[0];globalThis.answer=values[1];}}Reader.read();',answer:6},
+      {id:"string-written-after-fold",source:'(function(){function read(){let values=[5,6];word;answer=[values[0],this===undefined];}const word="use strict";read();})();',answer:[5,false]},
+      {id:"string-through-alias",source:'(function(){function read(){let values=[5,6];other;answer=[values[0],this===undefined];}const word="use strict",other=word;read();})();',answer:[5,false]},
+    ];
+    preserve("array-fold-surroundings", "constantPropagate", surroundings);
+    // A folded array has no uses, so this pass would take its declaration away.
+    preserve("array-fold-then-dead-code", "deadCodeEliminate", surroundings.map(row => ({...row, source: runPass("constantPropagate", row.source).code})));
+
+    // On one tree: control-flow-unflatten puts the statements in another order than the text, and dead-code-eliminate
+    // removes a function whose read of the array the binding still lists. The array of the second row folds. The order can name a
+    // case twice: its statements then stand twice in the tree, here in two lists, and the second read comes after the write.
+    // The last two rows have an outer variable of the same name, first for the array and then for an alias. There no crawl follows
+    // control-flow-unflatten, so the name in the block still gives the outer binding.
+    const {controlFlowUnflattenPass} = await import(pathToFileURL(join(ROOT, "src/passes/control-flow-unflatten.ts")).href);
+    const {antiDebugPass} = await import(pathToFileURL(join(ROOT, "src/passes/anti-debug.ts")).href);
+    const flattened = [
+      {id:"string-first-in-text",source:'(function(){var order="1|0|2".split("|");var step=0;while(true){switch(order[step++]){case "0":"use strict";continue;case "1":var values=[5,6];continue;case "2":answer=[values[0],this===undefined];continue;}break;}})();',answer:[5,false],folded:false},
+      {id:"removed-function-reads-array",source:'(function(){var order="0|2|1".split("|");var step=0;while(true){switch(order[step++]){case "0":var values=[5,6];continue;case "1":function unused(){return values[0];}continue;case "2":answer=values[0];continue;}break;}})();',answer:5,folded:true},
+      {id:"only-reader-removed-before-string",source:'(function(){let values=[5,6];"use strict";function unused(){return values[0];}answer=this===undefined;})();',answer:false,folded:true},
+      {id:"repeated-statement",source:'answer=[];{let values=[5,6];var order="1|0|1".split("|");var step=0;while(true){switch(order[step++]){case "0":answer.push(7);continue;case "1":var inner="0|1".split("|");var turn=0;while(true){switch(inner[turn++]){case "0":answer.push(values[0]);continue;case "1":values[0]=9;continue;}break;}continue;}break;}}',answer:[5,7,9],folded:false},
+      {id:"outer-variable-named-as-array",source:'{let values=Number("4");function guard(){(function(){}).constructor("debugger")();}guard(values);{var order="1|0".split("|");var step=0;while(true){switch(order[step++]){case "0":step=2;continue;case "1":let values=[5,6];answer=values[0];continue;}break;}}}',answer:5,folded:true},
+      {id:"outer-variable-named-as-alias",source:'{let other=String("xy");answer=other.length;{let values=[5,6];var order="1|0".split("|");var step=0;while(true){switch(order[step++]){case "0":answer=[answer,values[0]];continue;case "1":const other=values;other[0]=9;continue;}break;}}}',answer:[2,9],folded:false},
+    ].map(row => ({...row, code: parser.generate([controlFlowUnflattenPass, row.id.startsWith("outer-") ? antiDebugPass : passes.deadCodeEliminate, passes.constantPropagate].reduce((ast, pass) => pass.run(ast, row.source), parser.parse(row.source)))}));
+    for (const row of flattened) {
+      expect(observe(row.source).globals.answer, row.id + " source value").toEqual(encode(row.answer));
+      expect(observe(row.code), row.id).toEqual(observe(row.source));
+      expect([row.id, !row.code.includes("values[0]")]).toEqual([row.id, row.folded]);
+    }
+
+    // Each module imports a second module that changes the first element through the live export. A default export of
+    // an expression has no value before its statement, but it is an export too: its array does not fold.
+    // A "use strict" directive is an error in a function with a default parameter, in a module too.
+    // In the last row anti-debug first removes a statement of the module that reads the array.
+    const modules = [
+      {id:"let-exported-after-read",source:'let values=[5,6];hook();globalThis.answer=values[0];export {values};',answer:9,folded:false},
+      {id:"const-exported-after-read",source:'const values=[5,6];hook();globalThis.answer=values[0];export {values};',answer:9,folded:false},
+      {id:"exported-by-another-name",source:'var values=[5,6];const other=values;hook();globalThis.answer=values[0];export {other as values};',answer:9,folded:false},
+      {id:"exported-as-default",source:'let values=[5,6];hook();globalThis.answer=values[0];export default values;',answer:5,folded:false},
+      {id:"string-in-module-function",source:'function read(extra=1){let values=[5,6];"use strict";globalThis.answer=values[0];}read();export {};',answer:5,folded:false},
+      {id:"module-let-not-exported",source:'let values=[5,6];hook();globalThis.answer=values[0];export {};',answer:5,folded:true},
+      {id:"block-let-not-exported",source:'{let values=[5,6];globalThis.answer=values[0];}',answer:5,folded:true},
+      {id:"removed-statement-reads-array",source:'let values=[5,6];function guard(){(function(){}).constructor("debugger")();}guard(values[0]);globalThis.answer=values[1];export {};',answer:6,folded:true},
+    ].map(row => ({...row, code: parser.generate([...(row.id.startsWith("removed-") ? [antiDebugPass] : []), passes.constantPropagate].reduce((ast, pass) => pass.run(ast, row.source), parser.parse(row.source)))}));
+    const directory = mkdtempSync(join(tmpdir(), "array-fold-"));
+    try {
+      const names = modules.flatMap(row => [["before", row.source], ["after", row.code]].map(([stage, code]) => {
+        const name = `${row.id}-${stage}`;
+        writeFileSync(join(directory, `${name}.mjs`), `import "./${name}-peer.mjs";\n${code}`);
+        writeFileSync(join(directory, `${name}-peer.mjs`), `import * as peer from "./${name}.mjs";globalThis.hook=()=>{try{(peer.values??peer.default)[0]=9;}catch{}};`);
+        return name;
+      }));
+      writeFileSync(join(directory, "run.mjs"), `const answers={};for(const name of ${JSON.stringify(names)}){await import("./"+name+".mjs");answers[name]=globalThis.answer;}console.log(JSON.stringify(answers));`);
+      const child = spawnSync(process.execPath, [join(directory, "run.mjs")], {cwd: directory, encoding: "utf8", timeout: 10000});
+      expect({error: child.error, signal: child.signal, status: child.status, stderr: child.stderr}).toEqual({error: undefined, signal: null, status: 0, stderr: ""});
+      expect(JSON.parse(child.stdout)).toEqual(Object.fromEntries(modules.flatMap(row => [[`${row.id}-before`, row.answer], [`${row.id}-after`, row.answer]])));
+      expect(modules.map(row => [row.id, !row.code.includes("values[0]")])).toEqual(modules.map(row => [row.id, row.folded]));
+    } finally { rmSync(directory, {recursive: true, force: true}); }
+  }, 20000);
+
+  it("reads of literal arrays stay when the length may have changed before a write that depends on it", () => {
+    // The write to index 3 makes the length 4, so fill ends at index 3 and changes the second element.
+    const grown = (id: string, write: string) => ({id, source: `const values=[5,6];${write}values.fill(9,0,-1);answer=values[1];`, answer: 9, folded: false});
+    const rows = [
+      grown("assignment", "values[3]=8;"),
+      grown("compound-assignment", "values[3]+=1;"),
+      grown("logical-assignment", "values[3]??=8;"),
+      grown("postfix-update", "values[3]++;"),
+      grown("prefix-update", "--values[3];"),
+      grown("array-pattern", "[values[3]]=[8];"),
+      grown("array-pattern-default", "[values[3]=8]=[];"),
+      grown("array-pattern-rest", "[...values[3]]=[8];"),
+      grown("object-pattern", "({x:values[3]}={x:8});"),
+      grown("object-pattern-default", "({x:values[3]=8}={});"),
+      grown("object-pattern-rest", "({...values[3]}={x:8});"),
+      grown("nested-pattern", "({x:[values[3]]}={x:[8]});"),
+      grown("for-of", "for(values[3] of [8]);"),
+      grown("for-of-pattern", "for([values[3]] of [[8]]);"),
+      grown("for-in", "for(values[3] in {x:1});"),
+      grown("alias", "const other=values;other[3]++;"),
+      grown("called-function", "function grow(){values[3]++;}grow();"),
+      {id:"copy-from-behind-the-old-end",source:'const values=[5,6,7];values.push(1,2);values.copyWithin(0,1,5);answer=values[2];',answer:1,folded:false},
+      {id:"pop-in-function-called-twice",source:'const values=[5,6,7];function shorten(){values.pop();}shorten();shorten();answer=values[1];',answer:undefined,folded:false},
+      {id:"negative-splice-in-loop",source:'const values=[5,6,7];for(const turn of [1,2])values.splice(-1);answer=values[1];',answer:undefined,folded:false},
+      // Here the length is known at each step, or it does not matter: the read is replaced.
+      {id:"write-inside-the-length",source:'const values=[5,6];values[0]++;values.fill(9,0,-1);answer=values[1];',answer:6,folded:true},
+      {id:"growth-alone",source:'const values=[5,6];values[3]++;answer=values[1];',answer:6,folded:true},
+      {id:"delete-behind-the-end",source:'const values=[5,6];delete values[3];values.fill(9,0,-1);answer=values[1];',answer:6,folded:true},
+      {id:"copy-inside-the-length",source:'const values=[5,6,7];values.push(1);values.copyWithin(0,1,2);answer=values[2];',answer:7,folded:true},
+      {id:"single-pop",source:'const values=[5,6,7];values.pop();answer=values[1];',answer:6,folded:true},
+      {id:"single-pop-in-function",source:'function probe(){const values=[5,6,7];values.pop();return answer=values[1];}probe();probe();',answer:6,folded:true},
+    ];
+    const results = preserve("array-length-effects", "constantPropagate", rows);
+    expect(results.map(row => [row.id, !row.code.includes("answer = values[")])).toEqual(rows.map(row => [row.id, row.folded]));
   });
 
   it("cross-branch typeof rejects shadowed undefined classes and meaningful initializers", () => {
@@ -1001,211 +1121,495 @@ describe("runtime name resolution initialization activation", () => {
   });
 });
 
+const t254Cases = [
+  {
+    case_id: "CI-USING",
+    source: "{using o={[Symbol.dispose](){}};o.constructor=function(){return function(){}};var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
+    source_sha256: "ae4e14977750878b4de5635ddf6542c8b09a3dc54cd62eb8ca7cd377e8dc8c40",
+    syntax_form: "using_script",
+    extension: ".cjs",
+    structural_expectations: {
+      declaration: {parent: "VariableDeclaration", kind: "using", bindingKind: "const", id: "Identifier", owner: "Program"},
+      successor_rhs: {type: "Identifier", name: "value", value: null},
+    },
+    companion_id: "CI-COMP-PROGRAM",
+    companion_source: "function strip(x){};{const o={};o.constructor=function(){return function(){}};strip(o);var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
+    companion_sha256: "3acddc770109e500c345ca91ce6b9a820c1b3716302f1124c6da38a84a07682b",
+    direct_contract_sha256: "afd89f29771d18085a415131df55235908cfe71cbff49a158e610f1489015da2",
+    source_and_candidate_oracle: {
+      "completion": {
+        "kind": "normal",
+        "boundary": "synchronous classic-script evaluation and synchronous resource disposal"
+      },
+      "selected_globals": {
+        "answer": {
+          "presence": "present",
+          "type": "number",
+          "value": 1
+        },
+        "side": {
+          "presence": "absent"
+        }
+      },
+      "stdout": {
+        "encoding": "utf8",
+        "exact": ""
+      },
+      "stderr": {
+        "encoding": "utf8",
+        "exact": ""
+      },
+      "async_failure": {
+        "expected": "none"
+      }
+    },
+    execution_envelope: {
+      "mechanism": "isolated_node_classic_script",
+      "materialization": "Exact source or generated Candidate bytes are loaded as one .cjs classic script in a fresh child process and realm.",
+      "observation_point": "Immediately after synchronous script evaluation and synchronous resource disposal return normally.",
+      "settlement_policy": "No Promise or microtask settlement is permitted or needed; a pending async resource is an envelope violation.",
+      "timeout_milliseconds": 5000,
+      "cleanup": "Terminate the child process group and discard its realm, capture channel, and per-run temporary directory; cleanup failure blocks DIRECT."
+    },
+    candidate_equality_rule: "Candidate must complete in the same envelope and its normalized completion, selected globals, stdout, stderr, and async-failure observation must deep-equal both the source observation and this row's oracle.",
+    capability_binding: {
+      "probe_id": "C-01-HOST-CHECK",
+      "fixture_sha256": "ae4e14977750878b4de5635ddf6542c8b09a3dc54cd62eb8ca7cd377e8dc8c40",
+      "materialized_path": "<job-artifact-dir>/fixtures/CI-USING.ae4e14977750878b4de5635ddf6542c8b09a3dc54cd62eb8ca7cd377e8dc8c40.cjs",
+      "argv": [
+        "node",
+        "--check",
+        "<job-artifact-dir>/fixtures/CI-USING.ae4e14977750878b4de5635ddf6542c8b09a3dc54cd62eb8ca7cd377e8dc8c40.cjs"
+      ],
+      "decision": "Exit status 0 with empty stderr means DIRECT_REQUIRED. Exit status 1 with a stderr line that begins with 'SyntaxError: ' means DIRECT_UNSUPPORTED. Every other result, including a signal, a timeout or exit 1 without such a line, is BLOCKED."
+    },
+    companion_contract_sha256: "1660bb99439eda36904947fc6b90ddc389adaa471bd5ed860c62e4ee0bf31a4f",
+  },
+  {
+    case_id: "CI-USING-POISONED",
+    source: "function strip(x){}{using o={[Symbol.dispose](){}};o.constructor=function(){return function(){}};strip(o);var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
+    source_sha256: "93ce98b60eb33beff4cd76af35d200952a40c9658397fc7e60875372aafe7f58",
+    syntax_form: "using_script",
+    extension: ".cjs",
+    structural_expectations: {
+      declaration: {parent: "VariableDeclaration", kind: "using", bindingKind: "const", id: "Identifier", owner: "Program"},
+      successor_rhs: {type: "Identifier", name: "value", value: null},
+    },
+    companion_id: "CI-COMP-PROGRAM",
+    companion_source: "function strip(x){};{const o={};o.constructor=function(){return function(){}};strip(o);var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
+    companion_sha256: "3acddc770109e500c345ca91ce6b9a820c1b3716302f1124c6da38a84a07682b",
+    direct_contract_sha256: "a3fdf4c06ec301a891cad5ad72af8d93f90cee387a23694b64cac57afc3fb034",
+    source_and_candidate_oracle: {
+      "completion": {
+        "kind": "normal",
+        "boundary": "synchronous classic-script evaluation and synchronous resource disposal"
+      },
+      "selected_globals": {
+        "answer": {
+          "presence": "present",
+          "type": "number",
+          "value": 1
+        },
+        "side": {
+          "presence": "absent"
+        }
+      },
+      "stdout": {
+        "encoding": "utf8",
+        "exact": ""
+      },
+      "stderr": {
+        "encoding": "utf8",
+        "exact": ""
+      },
+      "async_failure": {
+        "expected": "none"
+      }
+    },
+    execution_envelope: {
+      "mechanism": "isolated_node_classic_script",
+      "materialization": "Exact source or generated Candidate bytes are loaded as one .cjs classic script in a fresh child process and realm.",
+      "observation_point": "Immediately after synchronous script evaluation and synchronous resource disposal return normally.",
+      "settlement_policy": "No Promise or microtask settlement is permitted or needed; a pending async resource is an envelope violation.",
+      "timeout_milliseconds": 5000,
+      "cleanup": "Terminate the child process group and discard its realm, capture channel, and per-run temporary directory; cleanup failure blocks DIRECT."
+    },
+    candidate_equality_rule: "Candidate must complete in the same envelope and its normalized completion, selected globals, stdout, stderr, and async-failure observation must deep-equal both the source observation and this row's oracle.",
+    capability_binding: {
+      "probe_id": "C-01-HOST-CHECK",
+      "fixture_sha256": "93ce98b60eb33beff4cd76af35d200952a40c9658397fc7e60875372aafe7f58",
+      "materialized_path": "<job-artifact-dir>/fixtures/CI-USING-POISONED.93ce98b60eb33beff4cd76af35d200952a40c9658397fc7e60875372aafe7f58.cjs",
+      "argv": [
+        "node",
+        "--check",
+        "<job-artifact-dir>/fixtures/CI-USING-POISONED.93ce98b60eb33beff4cd76af35d200952a40c9658397fc7e60875372aafe7f58.cjs"
+      ],
+      "decision": "Exit status 0 with empty stderr means DIRECT_REQUIRED. Exit status 1 with a stderr line that begins with 'SyntaxError: ' means DIRECT_UNSUPPORTED. Every other result, including a signal, a timeout or exit 1 without such a line, is BLOCKED."
+    },
+    companion_contract_sha256: "1660bb99439eda36904947fc6b90ddc389adaa471bd5ed860c62e4ee0bf31a4f",
+  },
+  {
+    case_id: "CI-AWAIT-USING-ASYNC",
+    source: "var value=1;async function run(){await using o={[Symbol.asyncDispose](){}};o.constructor=function(){return function(){}};o.constructor(\"value=2\")();}run();globalThis.answer=value;",
+    source_sha256: "d42ad0cfdd9b5d1e9526c442d9f9b02e0797e191db30485869d15e7f6cd9a9e3",
+    syntax_form: "await_using_script",
+    extension: ".cjs",
+    structural_expectations: {
+      declaration: {parent: "VariableDeclaration", kind: "await using", bindingKind: "const", id: "Identifier", owner: "FunctionDeclaration"},
+      successor_rhs: {type: "Identifier", name: "value", value: null},
+    },
+    companion_id: "CI-COMP-FUNCTION",
+    companion_source: "function strip(x){};var value=1;function run(){const o={};o.constructor=function(){return function(){}};strip(o);o.constructor(\"value=2\")();}run();globalThis.answer=value;",
+    companion_sha256: "8bfb799a5e52dc27a2ffc2b705f9f3d7afbe5f2ff395003226f0a976a3651828",
+    direct_contract_sha256: "00a8d13184bc3d41bedff646780cc3a0c39770f249991013bceef9bb0ca72aed",
+    source_and_candidate_oracle: {
+      "completion": {
+        "kind": "normal",
+        "boundary": "classic-script evaluation plus fulfilled captured run Promise"
+      },
+      "selected_globals": {
+        "answer": {
+          "presence": "present",
+          "type": "number",
+          "value": 1
+        },
+        "side": {
+          "presence": "absent"
+        }
+      },
+      "stdout": {
+        "encoding": "utf8",
+        "exact": ""
+      },
+      "stderr": {
+        "encoding": "utf8",
+        "exact": ""
+      },
+      "async_failure": {
+        "expected": "none"
+      }
+    },
+    execution_envelope: {
+      "mechanism": "isolated_node_classic_script_with_returned_promise_capture",
+      "materialization": "Parse the exact hash-verified source or Candidate as a classic script and replace only the unique top-level `run()` ExpressionStatement with `globalThis.__cpci_direct_promise = run()`; any absent or non-unique match is BLOCKED. No other source bytes or AST nodes may change.",
+      "observation_point": "After synchronous script evaluation, fulfillment of the captured returned Promise, and one additional microtask checkpoint; then read answer and side.",
+      "settlement_policy": "Require `globalThis.__cpci_direct_promise` to be a Promise, await `Promise.resolve(globalThis.__cpci_direct_promise)`, then await one `queueMicrotask` checkpoint. Rejection, an unhandled rejection, a missing or non-Promise capture, or timeout is an async failure and fails DIRECT.",
+      "timeout_milliseconds": 5000,
+      "cleanup": "Remove capture globals and rejection handlers, terminate the child process group, and discard its realm, channels, and per-run temporary directory; cleanup failure blocks DIRECT."
+    },
+    candidate_equality_rule: "Candidate must use the identical capture adapter and envelope; its normalized completion, Promise settlement, selected globals, stdout, stderr, and async-failure observation must deep-equal both source and this row's oracle.",
+    capability_binding: {
+      "probe_id": "C-01-HOST-CHECK",
+      "fixture_sha256": "d42ad0cfdd9b5d1e9526c442d9f9b02e0797e191db30485869d15e7f6cd9a9e3",
+      "materialized_path": "<job-artifact-dir>/fixtures/CI-AWAIT-USING-ASYNC.d42ad0cfdd9b5d1e9526c442d9f9b02e0797e191db30485869d15e7f6cd9a9e3.cjs",
+      "argv": [
+        "node",
+        "--check",
+        "<job-artifact-dir>/fixtures/CI-AWAIT-USING-ASYNC.d42ad0cfdd9b5d1e9526c442d9f9b02e0797e191db30485869d15e7f6cd9a9e3.cjs"
+      ],
+      "decision": "Exit status 0 with empty stderr means DIRECT_REQUIRED. Exit status 1 with a stderr line that begins with 'SyntaxError: ' means DIRECT_UNSUPPORTED. Every other result, including a signal, a timeout or exit 1 without such a line, is BLOCKED."
+    },
+    companion_contract_sha256: "7056c9f24c136b1fc83ea909cb5f50b571e0c7305902c48d5bc2331424a349f4",
+  },
+  {
+    case_id: "CI-AWAIT-USING-MODULE",
+    source: "export {};{await using o={[Symbol.asyncDispose](){}};o.constructor=function(){return function(){}};var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
+    source_sha256: "0f8fbfbec5377ed12a18249b730d5fdb58b30610233fbeca0a841fd5daae54c8",
+    syntax_form: "await_using_module",
+    extension: ".mjs",
+    structural_expectations: {
+      declaration: {parent: "VariableDeclaration", kind: "await using", bindingKind: "const", id: "Identifier", owner: "Program"},
+      successor_rhs: {type: "NumericLiteral", name: null, value: 1},
+    },
+    companion_id: "CI-COMP-PROGRAM",
+    companion_source: "function strip(x){};{const o={};o.constructor=function(){return function(){}};strip(o);var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
+    companion_sha256: "3acddc770109e500c345ca91ce6b9a820c1b3716302f1124c6da38a84a07682b",
+    direct_contract_sha256: "79967f3732b7c41f92c43c0602d1f388eeb0b271b8790846cb6aa0e95ce7e2cb",
+    source_and_candidate_oracle: {
+      "completion": {
+        "kind": "normal",
+        "boundary": "fulfilled ESM evaluation including top-level await and async resource disposal"
+      },
+      "selected_globals": {
+        "answer": {
+          "presence": "present",
+          "type": "number",
+          "value": 1
+        },
+        "side": {
+          "presence": "absent"
+        }
+      },
+      "stdout": {
+        "encoding": "utf8",
+        "exact": ""
+      },
+      "stderr": {
+        "encoding": "utf8",
+        "exact": ""
+      },
+      "async_failure": {
+        "expected": "none"
+      }
+    },
+    execution_envelope: {
+      "mechanism": "isolated_node_esm_dynamic_import_with_top_level_await",
+      "materialization": "Write the exact hash-verified source or generated Candidate bytes unchanged to a fresh .mjs file. A fixed .mjs observer imports that exact file by file URL and records observations through a dedicated evidence channel that is excluded from program stdout and stderr.",
+      "observation_point": "After the dynamic-import Promise fulfills, including all top-level-await evaluation and async resource disposal, and after one additional microtask checkpoint; then read answer and side.",
+      "settlement_policy": "Await `import(fixtureFileUrl)`, then await one `queueMicrotask` checkpoint. Module-evaluation rejection, unhandled rejection, unresolved top-level await, or timeout is an async failure and fails DIRECT.",
+      "timeout_milliseconds": 5000,
+      "cleanup": "Remove evidence channels, terminate the child process group, clear its global state, and remove wrapper, fixture, result, and per-run temporary files; cleanup failure blocks DIRECT."
+    },
+    candidate_equality_rule: "Candidate must use the identical ESM observer and envelope; its normalized module completion, selected globals, stdout, stderr, and async-failure observation must deep-equal both source and this row's oracle.",
+    capability_binding: {
+      "probe_id": "C-01-HOST-CHECK",
+      "fixture_sha256": "0f8fbfbec5377ed12a18249b730d5fdb58b30610233fbeca0a841fd5daae54c8",
+      "materialized_path": "<job-artifact-dir>/fixtures/CI-AWAIT-USING-MODULE.0f8fbfbec5377ed12a18249b730d5fdb58b30610233fbeca0a841fd5daae54c8.mjs",
+      "argv": [
+        "node",
+        "--check",
+        "<job-artifact-dir>/fixtures/CI-AWAIT-USING-MODULE.0f8fbfbec5377ed12a18249b730d5fdb58b30610233fbeca0a841fd5daae54c8.mjs"
+      ],
+      "decision": "Exit status 0 with empty stderr means DIRECT_REQUIRED. Exit status 1 with a stderr line that begins with 'SyntaxError: ' means DIRECT_UNSUPPORTED. Every other result, including a signal, a timeout or exit 1 without such a line, is BLOCKED."
+    },
+    companion_contract_sha256: "1660bb99439eda36904947fc6b90ddc389adaa471bd5ed860c62e4ee0bf31a4f",
+  },
+] as const;
+
 describe("runtime name resolution declaration kind admission", () => {
   it("T254 E17-04 retains unsupported declaration kinds in own-constructor admission", () => {
-    const cases = [
+    const cases = t254Cases;
+    const semanticControls = [
       {
-        "id": "using",
-        "source": "{using o={[Symbol.dispose](){}};o.constructor=function(){return function(){}};var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
-        "required_parse": {
-          "completeness": "whole",
-          "mode": "module-capable",
-          "recoveredErrors": 0,
-          "warnings": [],
-          "sourceType": "script"
-        },
-        "expected_declaration": [
-          {
-            "parent": "VariableDeclaration",
-            "kind": "using",
-            "bindingKind": "const",
-            "id": "Identifier",
-            "owner": "Program"
-          }
-        ],
-        "execute_runtime": true,
-        "expected_successor_rhs": "Identifier",
-        "expected_successor_rhs_name": "value",
-        "expected_successor_rhs_value": null,
-        "expected_source_answer": 1,
-        "role": "DISCRIMINATING_E17_04_CONFORMANCE"
+        id: "let",
+        source: "{let o={};o.constructor=function(){return function(){}};var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
       },
       {
-        "id": "using-poisoned",
-        "source": "function strip(x){}{using o={[Symbol.dispose](){}};o.constructor=function(){return function(){}};strip(o);var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
-        "required_parse": {
-          "completeness": "whole",
-          "mode": "module-capable",
-          "recoveredErrors": 0,
-          "warnings": [],
-          "sourceType": "script"
-        },
-        "expected_declaration": [
-          {
-            "parent": "VariableDeclaration",
-            "kind": "using",
-            "bindingKind": "const",
-            "id": "Identifier",
-            "owner": "Program"
-          }
-        ],
-        "execute_runtime": true,
-        "expected_successor_rhs": "Identifier",
-        "expected_successor_rhs_name": "value",
-        "expected_successor_rhs_value": null,
-        "expected_source_answer": 1,
-        "role": "SYNCHRONOUS_PRESERVATION_CONTROL"
+        id: "const",
+        source: "{const o={};o.constructor=function(){return function(){}};var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
       },
       {
-        "id": "let",
-        "source": "{let o={};o.constructor=function(){return function(){}};var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
-        "required_parse": {
-          "completeness": "whole",
-          "mode": "module-capable",
-          "recoveredErrors": 0,
-          "warnings": [],
-          "sourceType": "script"
-        },
-        "expected_declaration": [
-          {
-            "parent": "VariableDeclaration",
-            "kind": "let",
-            "bindingKind": "let",
-            "id": "Identifier",
-            "owner": "Program"
-          }
-        ],
-        "execute_runtime": true,
-        "expected_successor_rhs": "NumericLiteral",
-        "expected_successor_rhs_name": null,
-        "expected_successor_rhs_value": 1,
-        "expected_source_answer": 1,
-        "role": "SYNCHRONOUS_PRESERVATION_CONTROL"
+        id: "var-function",
+        source: "var value=1;function run(){var o={};o.constructor=function(){return function(){}};o.constructor(\"value=2\")();}run();globalThis.answer=value;",
       },
       {
-        "id": "const",
-        "source": "{const o={};o.constructor=function(){return function(){}};var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
-        "required_parse": {
-          "completeness": "whole",
-          "mode": "module-capable",
-          "recoveredErrors": 0,
-          "warnings": [],
-          "sourceType": "script"
-        },
-        "expected_declaration": [
-          {
-            "parent": "VariableDeclaration",
-            "kind": "const",
-            "bindingKind": "const",
-            "id": "Identifier",
-            "owner": "Program"
-          }
-        ],
-        "execute_runtime": true,
-        "expected_successor_rhs": "NumericLiteral",
-        "expected_successor_rhs_name": null,
-        "expected_successor_rhs_value": 1,
-        "expected_source_answer": 1,
-        "role": "SYNCHRONOUS_PRESERVATION_CONTROL"
+        id: "E05",
+        source: "var value=1;({constructor:function(){return function(){}}}).constructor(\"value=2\")();globalThis.answer=value;",
       },
-      {
-        "id": "var-function",
-        "source": "var value=1;function run(){var o={};o.constructor=function(){return function(){}};o.constructor(\"value=2\")();}run();globalThis.answer=value;",
-        "required_parse": {
-          "completeness": "whole",
-          "mode": "module-capable",
-          "recoveredErrors": 0,
-          "warnings": [],
-          "sourceType": "script"
+    ] as const;
+    const assertionKinds = ["PARSE", "DECLARATION", "SUCCESSOR_RHS", "CAPABILITY", "DIRECT", "COMPANION"] as const;
+    const jobManifestFields = ["case_id", "assertion_id", "evidence_mode", "fixture_sha256", "direct_contract_sha256", "node_version_exact", "capability_probe_id", "capability_result", "source_observation", "candidate_observation", "async_failure", "cleanup_status", "expected", "actual", "status", "non_execution_reason", "artifact_sha256"] as const;
+    const directory = mkdtempSync(join(tmpdir(), "cpci-t254-"));
+    const manifestPath = join(directory, "cases.json");
+    const outputPath = join(directory, "assertions.jsonl");
+    try {
+      writeFileSync(manifestPath, JSON.stringify({schema_version: "1.0", cases, companions: [
+        {
+          "companion_id": "CI-COMP-PROGRAM",
+          "source": "function strip(x){};{const o={};o.constructor=function(){return function(){}};strip(o);var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
+          "source_sha256": "3acddc770109e500c345ca91ce6b9a820c1b3716302f1124c6da38a84a07682b",
+          "owner": "Program",
+          "declaration_kind": "const",
+          "expected_successor_rhs": "Identifier(value)",
+          "source_and_candidate_oracle": {
+            "completion": {
+              "kind": "normal",
+              "boundary": "synchronous classic-script evaluation"
+            },
+            "selected_globals": {
+              "answer": {
+                "presence": "present",
+                "type": "number",
+                "value": 1
+              }
+            },
+            "stdout": {
+              "encoding": "utf8",
+              "exact": ""
+            },
+            "stderr": {
+              "encoding": "utf8",
+              "exact": ""
+            },
+            "async_failure": {
+              "expected": "none"
+            }
+          },
+          "execution_envelope": {
+            "mechanism": "isolated_node_classic_script",
+            "materialization": "Exact companion source or generated Candidate bytes are loaded as one .cjs classic script in a fresh child process and realm.",
+            "observation_point": "Immediately after synchronous script evaluation returns normally.",
+            "settlement_policy": "No Promise or microtask settlement is permitted or needed.",
+            "timeout_milliseconds": 5000,
+            "cleanup": "Terminate the child process group and discard its realm, capture channel and per-run temporary directory; cleanup failure blocks COMPANION."
+          },
+          "candidate_equality_rule": "Candidate must complete in the same envelope and its normalized completion, selected globals, stdout, stderr and async-failure observation must deep-equal both the source observation and this companion's oracle.",
+          "companion_contract_sha256": "1660bb99439eda36904947fc6b90ddc389adaa471bd5ed860c62e4ee0bf31a4f"
         },
-        "expected_declaration": [
-          {
-            "parent": "VariableDeclaration",
-            "kind": "var",
-            "bindingKind": "var",
-            "id": "Identifier",
-            "owner": "FunctionDeclaration"
+        {
+          "companion_id": "CI-COMP-FUNCTION",
+          "source": "function strip(x){};var value=1;function run(){const o={};o.constructor=function(){return function(){}};strip(o);o.constructor(\"value=2\")();}run();globalThis.answer=value;",
+          "source_sha256": "8bfb799a5e52dc27a2ffc2b705f9f3d7afbe5f2ff395003226f0a976a3651828",
+          "owner": "FunctionDeclaration",
+          "declaration_kind": "const",
+          "expected_successor_rhs": "Identifier(value)",
+          "source_and_candidate_oracle": {
+            "completion": {
+              "kind": "normal",
+              "boundary": "synchronous classic-script evaluation"
+            },
+            "selected_globals": {
+              "answer": {
+                "presence": "present",
+                "type": "number",
+                "value": 1
+              }
+            },
+            "stdout": {
+              "encoding": "utf8",
+              "exact": ""
+            },
+            "stderr": {
+              "encoding": "utf8",
+              "exact": ""
+            },
+            "async_failure": {
+              "expected": "none"
+            }
+          },
+          "execution_envelope": {
+            "mechanism": "isolated_node_classic_script",
+            "materialization": "Exact companion source or generated Candidate bytes are loaded as one .cjs classic script in a fresh child process and realm.",
+            "observation_point": "Immediately after synchronous script evaluation returns normally.",
+            "settlement_policy": "No Promise or microtask settlement is permitted or needed.",
+            "timeout_milliseconds": 5000,
+            "cleanup": "Terminate the child process group and discard its realm, capture channel and per-run temporary directory; cleanup failure blocks COMPANION."
+          },
+          "candidate_equality_rule": "Candidate must complete in the same envelope and its normalized completion, selected globals, stdout, stderr and async-failure observation must deep-equal both the source observation and this companion's oracle.",
+          "companion_contract_sha256": "7056c9f24c136b1fc83ea909cb5f50b571e0c7305902c48d5bc2331424a349f4"
+        }
+      ]}, null, 2) + "\n");
+      const result = spawnSync(process.execPath, [
+        "--import", "tsx",
+        "scripts/verify/const-propagate-correctness-ci.mts",
+        "ci-job",
+        "--manifest", manifestPath,
+        "--output", outputPath,
+      ], {cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30000});
+      expect(result.status, result.stderr || result.stdout).toBe(0);
+      const rows = readFileSync(outputPath, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+      const expectedIds = cases.flatMap(row => assertionKinds.map(kind => `${row.case_id}.${kind}`)).sort();
+      expect(rows.map(row => row.assertion_id)).toEqual(expectedIds);
+      expect(rows).toHaveLength(cases.length * assertionKinds.length);
+      for (const row of rows) {
+        const contract = cases.find(item => item.case_id === row.case_id);
+        expect(contract, row.assertion_id).toBeDefined();
+        for (const field of jobManifestFields) {
+          expect(row, `${row.assertion_id}.${field}`).toHaveProperty(field);
+        }
+        expect(row.fixture_sha256, row.assertion_id).toBe(contract?.source_sha256);
+        expect(row.direct_contract_sha256, row.assertion_id).toBe(contract?.direct_contract_sha256);
+        expect(row.node_version_exact, row.assertion_id).toBe(process.version);
+        expect(row.capability_probe_id, row.assertion_id).toBe("C-01-HOST-CHECK");
+        expect(row.artifact_sha256, row.assertion_id).toMatch(/^[0-9a-f]{64}$/);
+        if (row.assertion_id.endsWith(".DIRECT")) {
+          expect(["PASS", "NOT_EXECUTED_CAPABILITY_FALSE"], row.assertion_id).toContain(row.status);
+          expect(row.capability_result, row.assertion_id).toBe(row.status === "PASS" ? "DIRECT_REQUIRED" : "DIRECT_UNSUPPORTED");
+          if (row.status === "NOT_EXECUTED_CAPABILITY_FALSE") {
+            expect(row.non_execution_reason, row.assertion_id).toBe("FIXTURE_NODE_CHECK_SYNTAX_ERROR");
+            expect(row.source_observation, row.assertion_id).toBeNull();
+            expect(row.candidate_observation, row.assertion_id).toBeNull();
+          } else {
+            expect(row.source_observation?.completion, row.assertion_id).toEqual({kind: "normal"});
+            expect(row.candidate_observation, row.assertion_id).toEqual(row.source_observation);
+            expect(row.source_observation?.globals?.answer, row.assertion_id).toEqual({presence: "present", type: "number", value: 1});
+            expect(row.async_failure, row.assertion_id).toBeNull();
+            expect(row.cleanup_status, row.assertion_id).toBe("PASS");
           }
-        ],
-        "execute_runtime": true,
-        "expected_successor_rhs": "NumericLiteral",
-        "expected_successor_rhs_name": null,
-        "expected_successor_rhs_value": 1,
-        "expected_source_answer": 1,
-        "role": "SYNCHRONOUS_PRESERVATION_CONTROL"
-      },
-      {
-        "id": "E05",
-        "source": "var value=1;({constructor:function(){return function(){}}}).constructor(\"value=2\")();globalThis.answer=value;",
-        "required_parse": {
-          "completeness": "whole",
-          "mode": "module-capable",
-          "recoveredErrors": 0,
-          "warnings": [],
-          "sourceType": "script"
-        },
-        "expected_declaration": [],
-        "execute_runtime": true,
-        "expected_successor_rhs": "NumericLiteral",
-        "expected_successor_rhs_name": null,
-        "expected_successor_rhs_value": 1,
-        "expected_source_answer": 1,
-        "role": "SYNCHRONOUS_PRESERVATION_CONTROL"
-      },
-      {
-        "id": "await-using-async",
-        "source": "var value=1;async function run(){await using o={[Symbol.asyncDispose](){}};o.constructor=function(){return function(){}};o.constructor(\"value=2\")();}run();globalThis.answer=value;",
-        "required_parse": {
-          "completeness": "whole",
-          "mode": "module-capable",
-          "recoveredErrors": 0,
-          "warnings": [],
-          "sourceType": "script"
-        },
-        "expected_declaration": [
-          {
-            "parent": "VariableDeclaration",
-            "kind": "await using",
-            "bindingKind": "const",
-            "id": "Identifier",
-            "owner": "FunctionDeclaration"
-          }
-        ],
-        "execute_runtime": false,
-        "expected_successor_rhs": "Identifier",
-        "expected_successor_rhs_name": "value",
-        "expected_successor_rhs_value": null,
-        "expected_source_answer": null,
-        "role": "PARSED_AST_CONTROL_NO_RUNTIME_KILL"
-      },
-      {
-        "id": "await-using-module",
-        "source": "export {};{await using o={[Symbol.asyncDispose](){}};o.constructor=function(){return function(){}};var value=1;o.constructor(\"value=2\")();globalThis.answer=value;}",
-        "required_parse": {
-          "completeness": "whole",
-          "mode": "module-capable",
-          "recoveredErrors": 0,
-          "warnings": [],
-          "sourceType": "module"
-        },
-        "expected_declaration": [
-          {
-            "parent": "VariableDeclaration",
-            "kind": "await using",
-            "bindingKind": "const",
-            "id": "Identifier",
-            "owner": "Program"
-          }
-        ],
-        "execute_runtime": false,
-        "expected_successor_rhs": "NumericLiteral",
-        "expected_successor_rhs_name": null,
-        "expected_successor_rhs_value": 1,
-        "expected_source_answer": null,
-        "role": "PARSED_AST_CONTROL_NO_RUNTIME_KILL"
+        } else {
+          expect(row.status, row.assertion_id).toBe("PASS");
+        }
       }
-    ];
-    const results = cases.map(row => {
+
+      const semanticResults = semanticControls.map(row => {
+        const parsed = parser.parseWithDiagnostics(row.source);
+        const output = passes.constantPropagate.run(parsed.ast, row.source);
+        const code = parser.generate(output);
+        const answers = nodes(output, "AssignmentExpression").filter((node: any) =>
+          node.left.type === "MemberExpression"
+          && !node.left.computed
+          && node.left.object.name === "globalThis"
+          && node.left.property.name === "answer",
+        );
+        return {
+          id: row.id,
+          rhs: answers.map((node: any) => ({ type: node.right.type, value: node.right.value ?? null })),
+          before: observe(row.source),
+          after: observe(code),
+        };
+      });
+      const semanticExpected = semanticControls.map(row => ({
+        id: row.id,
+        rhs: [{ type: "NumericLiteral", value: 1 }],
+        before: { completion: { kind: "normal" }, globals: { answer: encode(1), side: { type: "absent" }, events: encode([]) }, stdout: "", stderr: "" },
+        after: { completion: { kind: "normal" }, globals: { answer: encode(1), side: { type: "absent" }, events: encode([]) }, stdout: "", stderr: "" },
+      }));
+
+      const parityManifestPath = join(directory, "parity.json");
+      writeFileSync(parityManifestPath, JSON.stringify({
+        required_manifest_path: manifestPath,
+        required_manifest_sha256: hash(readFileSync(manifestPath, "utf8")),
+        node_22_path: outputPath,
+        node_22_sha256: hash(readFileSync(outputPath, "utf8")),
+        node_24_path: outputPath,
+        node_24_sha256: hash(readFileSync(outputPath, "utf8")),
+      }, null, 2) + "\n");
+      const parity = spawnSync(process.execPath, [
+        "--import", "tsx",
+        "scripts/verify/const-propagate-correctness-ci.mts",
+        "ci-parity",
+        "--manifest", parityManifestPath,
+      ], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30000 });
+      record("T254-P-R19-01", { semanticResults, semanticExpected, rows, parity: { status: parity.status, stdout: parity.stdout, stderr: parity.stderr } });
+      expect(semanticResults).toEqual(semanticExpected);
+      expect(parity.status, "Node 24 evidence must not be accepted as Node 22 evidence").not.toBe(0);
+    } finally {
+      rmSync(directory, {recursive: true, force: true});
+    }
+  }, 30000);
+
+  // Independent of the verifier entry: the host runtime outcome of direct
+  // `using` execution, recorded on whichever Node.js major runs this file.
+  it("T254 E17-04 runtime observation records direct using completion on the host runtime", () => {
+    const major = Number(process.versions.node.split(".")[0]);
+    const direct = t254Cases.filter(row => row.syntax_form === "using_script");
+    expect(direct.map(row => row.case_id)).toEqual(["CI-USING", "CI-USING-POISONED"]);
+    const observations = direct.map(row => {
+      let compile: any = {kind: "compiled"};
+      try {new vm.Script(row.source);}
+      catch (error: any) {compile = {kind: "throw", name: error.name, message: error.message};}
+      return {case_id: row.case_id, fixture_sha256: hash(row.source), node_version_exact: process.version, compile, observation: observe(row.source)};
+    });
+    record("T254-RUNTIME-OBSERVATION", {node_version_exact: process.version, observations});
+    for (const [index, row] of direct.entries()) {
+      const actual = observations[index];
+      expect(actual.fixture_sha256, row.case_id).toBe(row.source_sha256);
+      if (major === 22) expect(actual.compile, `${row.case_id} Node.js 22 direct using`).toMatchObject({kind: "throw", name: "SyntaxError"});
+      if (major === 24) expect(actual.compile, `${row.case_id} Node.js 24 direct using`).toEqual({kind: "compiled"});
+      if (actual.compile.kind === "compiled") {
+        expect(actual.observation, row.case_id).toEqual({completion: {kind: "normal"}, globals: {answer: encode(1), side: {type: "absent"}, events: encode([])}, stdout: "", stderr: ""});
+      } else {
+        expect(actual.compile.name, row.case_id).toBe("SyntaxError");
+        expect(actual.observation.completion, row.case_id).toEqual({kind: "throw", name: "SyntaxError", message: actual.compile.message});
+        expect(actual.observation.globals.answer, row.case_id).toEqual({type: "absent"});
+      }
+    }
+  });
+
+  // Independent of the verifier entry and of host syntax support: the parser
+  // and pass structural rows that must stay active on every certified major.
+  it("T254 E17-04 structural observation records parse, declaration and successor rows", () => {
+    const observations = t254Cases.map(row => {
       const parsed = parser.parseWithDiagnostics(row.source);
       const parse = {completeness: parsed.completeness, mode: parsed.mode, recoveredErrors: parsed.recoveredErrors, warnings: parsed.warnings, sourceType: parsed.ast.program.sourceType};
       const declarations: any[] = [];
@@ -1213,20 +1617,23 @@ describe("runtime name resolution declaration kind admission", () => {
         if (path.node.id.type !== "Identifier" || path.node.id.name !== "o") return;
         const binding = path.scope.getBinding("o");
         const owner = path.findParent((parent: any) => parent.isFunction() || parent.isProgram());
-        declarations.push({parent: path.parentPath.node.type, kind: path.parentPath.node.kind, bindingKind: binding?.kind, id: path.node.id.type, owner: owner?.node.type});
+        declarations.push({parent: path.parentPath.node.type, kind: path.parentPath.node.kind, bindingKind: binding?.kind ?? null, id: path.node.id.type, owner: owner?.node.type ?? null});
       }});
       const output = passes.constantPropagate.run(parsed.ast, row.source);
-      const code = parser.generate(output);
-      const answers = nodes(output, "AssignmentExpression").filter((node: any) => node.left.type === "MemberExpression" && !node.left.computed && node.left.object.name === "globalThis" && node.left.property.name === "answer");
-      const rhs = answers.map((node: any) => ({type: node.right.type, name: node.right.name ?? null, value: node.right.value ?? null}));
-      return {id: row.id, source: row.source, parse, declarations, code, rhs, before: row.execute_runtime ? observe(row.source) : null, after: row.execute_runtime ? observe(code) : null};
+      const successor_rhs = nodes(output, "AssignmentExpression").filter((node: any) =>
+        node.left.type === "MemberExpression" && !node.left.computed && node.left.object.type === "Identifier"
+        && node.left.object.name === "globalThis" && node.left.property.type === "Identifier" && node.left.property.name === "answer",
+      ).map((node: any) => ({type: node.right.type, name: node.right.name ?? null, value: node.right.value ?? null}));
+      return {case_id: row.case_id, fixture_sha256: hash(row.source), node_version_exact: process.version, parse, declarations, successor_rhs};
     });
-    const actual = results.map(({source, code, ...row}) => row);
-    const expected = cases.map(row => {
-      const runtime = row.execute_runtime ? {completion: {kind: "normal"}, globals: {answer: encode(1), side: {type: "absent"}, events: {type: "array", values: []}}, stdout: "", stderr: ""} : null;
-      return {id: row.id, parse: row.required_parse, declarations: row.expected_declaration, rhs: [{type: row.expected_successor_rhs, name: row.expected_successor_rhs_name, value: row.expected_successor_rhs_value}], before: runtime, after: runtime};
-    });
-    record("T254-P-R19-01", {results, actual, expected});
-    expect(actual).toEqual(expected);
+    record("T254-STRUCTURAL-OBSERVATION", {node_version_exact: process.version, observations});
+    expect(observations.map(row => row.case_id)).toEqual(["CI-USING", "CI-USING-POISONED", "CI-AWAIT-USING-ASYNC", "CI-AWAIT-USING-MODULE"]);
+    expect(observations.map(({node_version_exact, ...row}) => row)).toEqual(t254Cases.map(row => ({
+      case_id: row.case_id,
+      fixture_sha256: row.source_sha256,
+      parse: {completeness: "whole", mode: "module-capable", recoveredErrors: 0, warnings: [], sourceType: row.syntax_form === "await_using_module" ? "module" : "script"},
+      declarations: [row.structural_expectations.declaration],
+      successor_rhs: [row.structural_expectations.successor_rhs],
+    })));
   });
 });

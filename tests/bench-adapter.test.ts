@@ -4,16 +4,17 @@
  */
 import { describe, it, expect } from "vitest";
 import { execSync } from "node:child_process";
-import { writeFileSync, readFileSync, mkdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { writeFileSync, readFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 const ADAPTER = "npx tsx scripts/bench-jsdeobsbench.ts";
 const TIMEOUT = 60000;
 
 function tmpDir(name: string) {
-  const dir = join(__dirname, "..", `.tmp-bench-${name}`);
-  mkdirSync(dir, { recursive: true });
-  return dir;
+  const parent = tmpdir();
+  const label = name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24);
+  return mkdtempSync(join(parent, `bench-adapter-${label}-`));
 }
 
 function cleanup(dir: string) {

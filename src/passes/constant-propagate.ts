@@ -55,7 +55,9 @@ export const constantPropagatePass: ASTPass = {
   description: "Inline variables assigned once to constant values",
 
   run(ast: File): File {
-    let facts = runtimeNameFacts(ast);
+    traverse(ast, { Program(path: any) { path.scope.crawl(); path.skip(); } }); // an earlier pass can move and remove code on this tree
+    let facts = runtimeNameFacts(ast), otherCode: ReturnType<typeof collectOtherCode> | undefined;
+    const arrayOrderCache = new WeakMap<object, ArrayOrderLocation>();
     const script = ast.program.sourceType !== "module" || ((ast as any).errors?.length ?? 0) > 0;
     const ineffectiveScriptGlobalSpecialBinding = (binding: any, name: string): boolean =>
       script && binding.kind === "var" && binding.scope.path.isProgram()
@@ -70,9 +72,8 @@ export const constantPropagatePass: ASTPass = {
 
         const binding = path.scope.getBinding(id.node.name);
         if (!binding) return;
-        // At script global scope these names denote existing non-writable global
-        // properties. The initializer still evaluates, but its value never becomes
-        // the effective binding value and therefore cannot be propagated.
+        // At script global scope these names denote existing non-writable global properties. The initializer still evaluates,
+        // but its value never becomes the effective binding value and therefore cannot be propagated.
         if (ineffectiveScriptGlobalSpecialBinding(binding, id.node.name)) return;
         if (facts.written(binding)) return;
 
@@ -87,6 +88,7 @@ export const constantPropagatePass: ASTPass = {
           for (const ref of [...binding.referencePaths]) {
             if (ref.isIdentifier() && !facts.dynamicLookup(ref, id.node.name) && evaluatesAfter(ref, path, facts, script)) {
               ref.replaceWith(t.isIdentifier(init.node) && !facts.intrinsicAt(ref, "undefined") ? t.unaryExpression("void", t.numericLiteral(0)) : t.cloneNode(init.node));
+              if (t.isStringLiteral(init.node, { value: "use strict" })) otherCode?.strings.set(bodyOf(ref), Infinity);
             }
           }
           return;
@@ -114,22 +116,14 @@ export const constantPropagatePass: ASTPass = {
         }
 
         // Propagate constant array element access: const arr = ["a", "b"]; arr[0] → "a"
-        if (t.isArrayExpression(init.node) && isAllLiterals(init.node) && facts.intrinsicReadsSafe(init)) {
-          // Verify no element mutations (arr[i] = value)
-          const hasMutation = binding.referencePaths.some(ref => {
-            const memberPath = ref.parentPath;
-            if (facts.dynamicLookup(ref, id.node.name)) return true;
-            if (!memberPath?.isMemberExpression() || memberPath.node.object !== ref.node) return false;
-            const assignPath = memberPath.parentPath;
-            if (assignPath?.isAssignmentExpression() && assignPath.node.left === memberPath.node) return true;
-            if (assignPath?.isUpdateExpression()) return true;
-            return false;
-          });
-          if (hasMutation) return;
-
+        if ((binding.kind === "const" || ((binding.kind === "let" || binding.kind === "var") && !(script && binding.scope.path.isProgram()))) && t.isArrayExpression(init.node) && isAllLiterals(init.node) && facts.intrinsicReadsSafe(init)) {
           const elements = init.node.elements;
+          const repeatableStabilityByIndex = new Map<number, boolean>();
+          const hasArrayAlias = binding.referencePaths.some((reference: any) =>
+            reference.parentPath?.isVariableDeclarator() && reference.parentPath.node.init === reference.node);
           let allReplaced = true;
-          for (const ref of [...binding.referencePaths]) {
+          const replacements: Array<{ memberPath: any; element: t.Expression }> = [];
+          for (const ref of binding.referencePaths) {
             const memberPath = ref.parentPath;
             if (facts.dynamicLookup(ref, id.node.name)) { allReplaced = false; continue; }
             if (!memberPath?.isMemberExpression() ||
@@ -138,6 +132,7 @@ export const constantPropagatePass: ASTPass = {
               allReplaced = false;
               continue;
             }
+            if (!isArrayElementRead(memberPath)) { allReplaced = false; continue; }
             const prop = memberPath.node.property;
             if (!t.isNumericLiteral(prop)) { allReplaced = false; continue; }
             const idx = prop.value;
@@ -148,7 +143,24 @@ export const constantPropagatePass: ASTPass = {
             const el = elements[idx];
             if (!el || t.isSpreadElement(el)) { allReplaced = false; continue; }
             if (!evaluatesAfter(memberPath, path, facts, script)) { allReplaced = false; continue; }
-            memberPath.replaceWith(t.isIdentifier(el) && !facts.intrinsicAt(memberPath, "undefined") ? t.unaryExpression("void", t.numericLiteral(0)) : t.cloneNode(el));
+            const cacheableRepeatableRead = !hasArrayAlias && memberPath.getFunctionParent() !== null;
+            let stable = cacheableRepeatableRead ? repeatableStabilityByIndex.get(idx) : undefined;
+            if (stable === undefined) {
+              stable = arrayElementStableAtRead(binding, memberPath, idx, elements.length, facts, script, arrayOrderCache);
+              if (cacheableRepeatableRead) repeatableStabilityByIndex.set(idx, stable);
+            }
+            if (!stable) { allReplaced = false; continue; }
+            // Legacy octal text (010, 09, "\101") has another meaning or is an error in strict code: write the value.
+            replacements.push({ memberPath, element: /^0\d|^.(?:[^\\]|\\\D|\\0)*?\\(?:[1-9]|0\d)/s.test(String(el.extra?.raw)) ? t.valueToNode((el as t.StringLiteral).value) : el });
+          }
+          // Without its uses the declaration goes, here or in a later pass. The array stays when that changes other code.
+          if (replacements.length > 0 && foldChangesOtherCode(binding, otherCode ??= collectOtherCode(ast))) return;
+          for (const replacement of replacements) {
+            replacement.memberPath.replaceWith(
+              t.isIdentifier(replacement.element) && !facts.intrinsicAt(replacement.memberPath, "undefined")
+                ? t.unaryExpression("void", t.numericLiteral(0))
+                : t.cloneNode(replacement.element),
+            );
           }
           if (allReplaced && !facts.observed(binding)) {
             path.remove();
@@ -210,6 +222,300 @@ export const constantPropagatePass: ASTPass = {
   },
 };
 
+type ArrayAlias = { binding: any; declaration: any | null };
+
+function isArrayElementRead(member: any): boolean {
+  return !isWriteTarget(member);
+}
+
+/** Every ECMAScript write position that may transparently contain a member. */
+function isWriteTarget(site: any): boolean {
+  let position = site;
+  for (let parent = position.parentPath; parent; parent = position.parentPath) {
+    if ((parent.isAssignmentExpression() && parent.node.left === position.node)
+      || (parent.isUpdateExpression() && parent.node.argument === position.node)
+      || (parent.isUnaryExpression({ operator: "delete" }) && parent.node.argument === position.node)
+      || ((parent.isForInStatement() || parent.isForOfStatement()) && parent.node.left === position.node)) return true;
+    const transparent = parent.isParenthesizedExpression() || parent.isObjectPattern() || parent.isArrayPattern()
+      || (parent.isObjectProperty() && parent.parentPath?.isObjectPattern() && parent.node.value === position.node)
+      || (parent.isAssignmentPattern() && parent.node.left === position.node)
+      || (parent.isRestElement() && parent.node.argument === position.node);
+    if (!transparent) return false;
+    position = parent;
+  }
+  return false;
+}
+
+/**
+ * A literal array element is stable only when every use of the array (and of
+ * a proven const alias) that may run before this read is known not to affect
+ * the target index. Unknown ordering, receiver identity, computed members,
+ * calls, callbacks, or escapes conservatively retain the read.
+ */
+function arrayElementStableAtRead(
+  binding: any,
+  read: any,
+  targetIndex: number,
+  literalLength: number,
+  facts: RuntimeNameFacts,
+  script: boolean,
+  orderCache: WeakMap<object, ArrayOrderLocation>,
+): boolean {
+  const aliases: ArrayAlias[] = [{ binding, declaration: null }];
+  const seen = new Set<any>();
+  let lengthChangingEffects = 0;
+  let lengthSensitiveNonChangingEffect = false;
+
+  for (let cursor = 0; cursor < aliases.length; cursor++) {
+    const alias = aliases[cursor];
+    if (seen.has(alias.binding)) continue;
+    seen.add(alias.binding);
+
+    for (const reference of alias.binding.referencePaths as any[]) {
+      if (reference.removed || definitelyAfterArrayRead(reference, read, orderCache)) continue;
+      if (facts.dynamicLookup(reference, reference.node.name)) return false;
+
+      const use = classifyArrayReference(reference, read, targetIndex, literalLength, facts);
+      if (use.kind === "unsafe") return false;
+      if (use.kind === "alias") {
+        const aliasBinding = use.declaration.scope.getBinding(use.name);
+        if (!aliasBinding || aliasBinding.constantViolations.length > 0) return false;
+        if (!evaluatesAfter(read, use.declaration, facts, script)) return false;
+        aliases.push({ binding: aliasBinding, declaration: use.declaration });
+      } else if (use.kind === "safe") {
+        if (use.changesLength) lengthChangingEffects += use.lengthSensitive && canRepeat(reference, binding.path) ? 2 : 1;
+        if (use.lengthSensitive && !use.changesLength) lengthSensitiveNonChangingEffect = true;
+      }
+    }
+  }
+  // A proof based on the literal initializer length is valid for one effect.
+  // After any length-changing effect, a second changer or a negative/default
+  // length-sensitive bound requires a flow-sensitive length proof we do not
+  // have; conservatively retain the read.
+  return lengthChangingEffects <= 1
+    && !(lengthChangingEffects === 1 && lengthSensitiveNonChangingEffect);
+}
+
+type ArrayReferenceUse =
+  | { kind: "safe"; changesLength: boolean; lengthSensitive: boolean }
+  | { kind: "unsafe" }
+  | { kind: "alias"; declaration: any; name: string };
+
+const safeArrayUse = (changesLength = false, lengthSensitive = false): ArrayReferenceUse =>
+  ({ kind: "safe", changesLength, lengthSensitive });
+
+function classifyArrayReference(
+  reference: any,
+  read: any,
+  targetIndex: number,
+  literalLength: number,
+  facts: RuntimeNameFacts,
+): ArrayReferenceUse {
+  const parent = reference.parentPath;
+
+  if (parent?.isVariableDeclarator() && parent.node.init === reference.node) {
+    const id = parent.get("id");
+    if (parent.parentPath?.node.kind === "const" && id.isIdentifier()) {
+      return { kind: "alias", declaration: parent, name: id.node.name };
+    }
+    return { kind: "unsafe" };
+  }
+
+  if (!parent?.isMemberExpression() || parent.node.object !== reference.node) return { kind: "unsafe" };
+  const owner = parent.parentPath;
+  const writes = isWriteTarget(parent);
+  const calls = owner?.isCallExpression() && owner.node.callee === parent.node;
+  const index = memberIndex(parent);
+  // Own literal elements and length cannot invoke an inherited accessor.
+  if (!writes && !calls && ((index !== null && index < literalLength) || memberName(parent) === "length")) return safeArrayUse();
+  if (!facts.arrayIntrinsicsUnmodified(reference)) return { kind: "unsafe" };
+  if (isWriteTarget(parent)) {
+    const effect = assignmentLeavesArrayIndexStable(owner, parent, targetIndex, literalLength);
+    return effect?.stable ? safeArrayUse(effect.changesLength, false) : { kind: "unsafe" };
+  }
+  if (owner?.isCallExpression() && owner.node.callee === parent.node) {
+    const effect = methodCallLeavesArrayIndexStable(owner, parent, targetIndex, literalLength, reference, facts);
+    return effect?.stable ? safeArrayUse(effect.changesLength, effect.lengthSensitive) : { kind: "unsafe" };
+  }
+
+  if (memberIndex(parent) !== null || memberName(parent) === "length") return safeArrayUse();
+  return { kind: "unsafe" };
+}
+
+type ArrayEffectProof = { stable: boolean; changesLength: boolean; lengthSensitive: boolean };
+
+function assignmentLeavesArrayIndexStable(assignment: any, member: any, targetIndex: number, length: number): ArrayEffectProof | null {
+  if (!assignment) return null;
+  if (assignment.isAssignmentExpression()) {
+    if (assignment.node.operator !== "=") {
+      return { stable: memberDefinitelyDisjoint(member, targetIndex), changesLength: memberIndex(member)! >= length, lengthSensitive: false };
+    }
+  } else if (assignment.isUpdateExpression() || assignment.isUnaryExpression({ operator: "delete" })) {
+    return { stable: memberDefinitelyDisjoint(member, targetIndex), changesLength: assignment.isUpdateExpression() && memberIndex(member)! >= length, lengthSensitive: false };
+  } else if (assignment.isForInStatement() || assignment.isForOfStatement()
+    || assignment.isArrayPattern() || assignment.isObjectPattern()
+    || assignment.isObjectProperty() || assignment.isAssignmentPattern() || assignment.isRestElement()) {
+    return { stable: memberDefinitelyDisjoint(member, targetIndex), changesLength: memberIndex(member)! >= length, lengthSensitive: false };
+  }
+  if (memberName(member) === "length") {
+    const value = numericConstant(assignment.get("right"));
+    return { stable: value !== null && Number.isInteger(value) && value >= 0 && value > targetIndex, changesLength: true, lengthSensitive: false };
+  }
+  const index = memberIndex(member);
+  return { stable: index !== null && index !== targetIndex, changesLength: index !== null && index >= length, lengthSensitive: false };
+}
+
+function memberDefinitelyDisjoint(member: any, targetIndex: number): boolean {
+  const index = memberIndex(member);
+  return index !== null && index !== targetIndex;
+}
+
+function memberIndex(member: any): number | null {
+  if (!member.node.computed) return null;
+  const property = member.get("property");
+  const value = numericConstant(property);
+  return value !== null && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+function memberName(member: any): string | null {
+  if (!member.node.computed && member.get("property").isIdentifier()) return member.node.property.name;
+  if (member.node.computed && member.get("property").isStringLiteral()) return member.node.property.value;
+  return null;
+}
+
+function numericConstant(path: any): number | null {
+  if (path?.isNumericLiteral()) return path.node.value;
+  if (path?.isUnaryExpression({ operator: "-" }) && path.get("argument").isNumericLiteral()) {
+    return -path.node.argument.value;
+  }
+  return null;
+}
+
+function methodCallLeavesArrayIndexStable(call: any, member: any, targetIndex: number, length: number, reference: any, facts: RuntimeNameFacts): ArrayEffectProof | null {
+  if (member.node.computed || !member.get("property").isIdentifier()) return null;
+  if (!facts.arrayIntrinsicsUnmodified(reference)) return null;
+  const name = member.node.property.name;
+  const args = call.get("arguments");
+  if (args.some((argument: any) => argument.isSpreadElement())) return null;
+
+  if (["reverse", "sort", "shift", "unshift"].includes(name)) return null;
+  if (name === "push") return { stable: true, changesLength: true, lengthSensitive: false };
+  if (name === "pop") return { stable: targetIndex !== length - 1, changesLength: true, lengthSensitive: true };
+  if (name === "splice") {
+    const start = relativeArrayIndex(args[0], length);
+    return { stable: start !== null && targetIndex < start, changesLength: true, lengthSensitive: numericConstant(args[0])! < 0 };
+  }
+  if (name === "fill") {
+    const start = args.length > 1 ? relativeArrayIndex(args[1], length) : 0;
+    const end = args.length > 2 ? relativeArrayIndex(args[2], length) : length;
+    const sensitive = args.length <= 2 || numericConstant(args[1])! < 0 || (args.length > 2 && numericConstant(args[2])! < 0);
+    return { stable: start !== null && end !== null && !(targetIndex >= start && targetIndex < end), changesLength: false, lengthSensitive: sensitive };
+  }
+  if (name === "copyWithin") {
+    const destination = relativeArrayIndex(args[0], length);
+    const start = relativeArrayIndex(args[1], length);
+    const end = args.length > 2 ? relativeArrayIndex(args[2], length) : length;
+    if (destination === null || start === null || end === null) return null;
+    const count = Math.min(Math.max(end - start, 0), length - destination);
+    const sensitive = args.length <= 2 || args.some((argument: any) => numericConstant(argument)! < 0 || numericConstant(argument)! > length);
+    return { stable: targetIndex < destination || targetIndex >= destination + count, changesLength: false, lengthSensitive: sensitive };
+  }
+
+  const readOnly = ["at", "includes", "indexOf", "lastIndexOf", "join", "slice", "concat", "keys", "values", "entries"];
+  if (readOnly.includes(name)) return { stable: true, changesLength: false, lengthSensitive: false };
+  const callbacks = ["every", "filter", "find", "findIndex", "flatMap", "forEach", "map", "reduce", "reduceRight", "some"];
+  if (callbacks.includes(name) && callbackArgumentsLocallySafe(name, args, facts)) return { stable: true, changesLength: false, lengthSensitive: false };
+  return null;
+}
+
+function callbackArgumentsLocallySafe(name: string, args: any[], facts: RuntimeNameFacts): boolean {
+  const callback = args[0];
+  if (!callback || !callback.isArrowFunctionExpression()) return false;
+  if (callback.get("params").some((parameter: any) => !parameter.isIdentifier())) return false;
+  let hasDirectEval = false;
+  callback.traverse({ CallExpression(path: any) {
+    if (facts.possibleDirectEval(path.node.callee, path)) hasDirectEval = true;
+  } });
+  if (hasDirectEval) return false;
+  if (args.some(argument => argument.isSpreadElement())) return false;
+  const arrayParameterIndex = name === "reduce" || name === "reduceRight" ? 3 : 2;
+  const arrayParameter = callback.get("params")[arrayParameterIndex];
+  if (!arrayParameter) return true;
+  for (const identifier of Object.keys(t.getBindingIdentifiers(arrayParameter.node))) {
+    const parameterBinding = arrayParameter.scope.getBinding(identifier);
+    if (!parameterBinding || parameterBinding.referencePaths.length > 0 || parameterBinding.constantViolations.length > 0) return false;
+  }
+  return true;
+}
+
+function relativeArrayIndex(path: any, length: number): number | null {
+  const value = numericConstant(path);
+  if (value === null || !Number.isInteger(value)) return null;
+  if (value < 0) return Math.max(length + value, 0);
+  return Math.min(value, length);
+}
+
+/** A loop, function or class between the use and the declaration of the array can run the use again on the same array. Each run of a pop, or
+ *  of a splice that counts from the end, then removes another element: such a use counts as two effects. */
+function canRepeat(use: any, declarator: any): boolean {
+  for (let path = use; path; path = path.parentPath) {
+    if (path.isLoop() || path.isFunction() || path.isClassBody()) return true;
+    if (path.node === declarator.parentPath.parentPath.node) return false;
+  }
+  return false;
+}
+
+type ArrayOrderLocation = {
+  functionNode: object | null;
+  repeats: boolean;
+  statementNode: t.Node | null;
+  list: StatementList | null;
+  index: number;
+};
+
+function arrayOrderLocation(site: any, cache: WeakMap<object, ArrayOrderLocation>): ArrayOrderLocation {
+  const cached = cache.get(site);
+  if (cached) return cached;
+  let functionNode: object | null = null;
+  for (let path = site; path?.parentPath; path = path.parentPath) {
+    const parent = path.parentPath;
+    if (parent.isFunctionParent()
+      || (!parent.node.static && path.key === "value"
+        && ["ClassProperty", "ClassPrivateProperty", "ClassAccessorProperty"].includes(parent.node.type))) {
+      functionNode = parent.node;
+      break;
+    }
+  }
+  let repeats = false;
+  if (functionNode === null) {
+    for (let path = site; path; path = path.parentPath) {
+      if (path.isWhileStatement() || path.isDoWhileStatement() || path.isForStatement()
+        || path.isForInStatement() || path.isForOfStatement()) { repeats = true; break; }
+    }
+  }
+  const statement = site.getStatementParent();
+  const list = statement ? listOf(statement) : null;
+  const location = { functionNode, repeats, statementNode: statement?.node ?? null, list, index: statement && list ? indexIn(list, statement.node) : -1 };
+  cache.set(site, location);
+  return location;
+}
+
+/** A later statement is after this read only in a region that cannot repeat. */
+function definitelyAfterArrayRead(reference: any, read: any, cache: WeakMap<object, ArrayOrderLocation>): boolean {
+  const referenceLocation = arrayOrderLocation(reference, cache);
+  const readLocation = arrayOrderLocation(read, cache);
+  if (referenceLocation.functionNode !== readLocation.functionNode) return false;
+  // Any function body may be invoked again. A loop repeats every contained statement list, including nested switch cases
+  // and labelled blocks. An export stands anywhere in the module, but other modules can use it before that statement.
+  if (readLocation.functionNode !== null || readLocation.repeats || reference.parentPath?.isExportSpecifier() || reference.parentPath?.isExportDefaultDeclaration()) return false;
+  if (!referenceLocation.statementNode || !readLocation.statementNode
+    || referenceLocation.statementNode === readLocation.statementNode) return false;
+  if (!referenceLocation.list || !readLocation.list
+    || referenceLocation.list.node !== readLocation.list.node
+    || referenceLocation.list.key !== readLocation.list.key) return false;
+  return referenceLocation.index > readLocation.index;
+}
+
 function isSimpleLiteral(node: t.Node): boolean {
   if (t.isNumericLiteral(node)) return true;
   if (t.isStringLiteral(node)) return true;
@@ -220,15 +526,45 @@ function isSimpleLiteral(node: t.Node): boolean {
 }
 
 function isAllLiterals(arr: t.ArrayExpression): boolean {
-  return arr.elements.length > 0 && arr.elements.every(
-    el => el !== null && !t.isSpreadElement(el) && isSimpleLiteral(el),
-  );
+  return arr.elements.length > 0 && arr.elements.every(el => el !== null && !t.isSpreadElement(el) && isSimpleLiteral(el));
 }
 
-/**
- * Walk up from a path to find the nearest IfStatement ancestor and
- * determine which branch (consequent or alternate) the path is in.
- */
+const bodyOf = (path: any): t.Node => (path.getFunctionParent() ?? path.scope.getProgramParent().path).node;
+/** What a fold can change, collected once in a run. strings: per body the place of the last plain "use strict" string, which could become a
+ *  directive (in strict code: an error). functions: the sloppy ones by name; in a block they could get a var binding. order: the place
+ *  of each node in the tree. The text position does not give it, because an earlier pass can move statements. repeated: some node
+ *  stands at two places, as when a dispatcher names a label twice. Then no order holds, and the arrays stay until the next parse. */
+function collectOtherCode(ast: File) {
+  const strings = new Map<t.Node, number>(), functions = new Map<string, any[]>(), statements: any[] = [], order = new Map<t.Node, number>();
+  traverse(ast, { enter(path: any) { order.set(path.node, order.size); },
+    StringLiteral(path: any) {
+      if (path.node.value === "use strict") strings.set(bodyOf(path), order.get(path.node)!);
+    },
+    ExpressionStatement(path: any) { if (t.isIdentifier(path.node.expression) || t.isMemberExpression(path.node.expression)) statements.push(path); },
+    FunctionDeclaration(path: any) {
+      if (path.node.id && !path.node.async && !path.node.generator && !path.isInStrictMode()) (functions.get(path.node.id.name) ?? functions.set(path.node.id.name, []).get(path.node.id.name)!).push(path);
+    },
+  });
+  if (strings.size > 0) for (const path of statements) strings.set(bodyOf(path), Infinity); // this run can still write the string there
+  const places = new Set<t.Node>(); let repeated = false;
+  t.traverseFast(ast, node => {
+    if (places.has(node)) repeated = true; else places.add(node);
+  });
+  return { strings, functions, order, repeated };
+}
+/** The binding that the var of a block function meets: a plain catch parameter does not stop it, any other nearer declaration does. */
+const reached = (scope: any, name: string): any => { const met = scope?.getBinding(name); return met?.path.isCatchClause() && t.isIdentifier(met.path.node.param) ? reached(met.scope.parent, name) : met; };
+function foldChangesOtherCode(binding: any, { strings, functions, order, repeated }: ReturnType<typeof collectOtherCode>): boolean {
+  const home = bodyOf(binding.path), scope = binding.scope.path.node;
+  if (repeated) return true;
+  if (strings.size > 0 && [binding.path, ...binding.referencePaths].some(path => strings.has(bodyOf(path)) && !(strings.get(bodyOf(path))! < order.get(path.node)!))) return true;
+  // A declaration between the array and the function does not count: a later pass can remove it. Babel gives the uses beside
+  // the function of an if branch to that function, so writes to the array are not seen, nor its var in an inner function.
+  return (functions.get(binding.identifier.name) ?? []).some(path => within(path, scope) && ((bodyOf(path) === home && (scope !== home || t.isProgram(home)))
+    || (path.findParent((parent: any) => !parent.isLabeledStatement()).isIfStatement() && (bodyOf(path) === home || reached(path.parentPath.scope.parent, binding.identifier.name) === binding))));
+}
+
+/** The nearest IfStatement ancestor of a path, and the branch (consequent or alternate) that holds the path. */
 function getIfBranch(path: NodePath): { ifNode: t.IfStatement; branch: "consequent" | "alternate" } | null {
   let current: NodePath | null = path;
   while (current && current.parentPath) {
@@ -246,9 +582,7 @@ function getIfBranch(path: NodePath): { ifNode: t.IfStatement; branch: "conseque
   return null;
 }
 
-/**
- * Determine the typeof class for a literal expression.
- */
+/** The typeof class of a literal expression. */
 function typeofClass(node: t.Expression): string | null {
   if (t.isStringLiteral(node)) return "string";
   if (t.isTemplateLiteral(node) && node.expressions.length === 0) return "string";
@@ -260,12 +594,9 @@ function typeofClass(node: t.Expression): string | null {
   return null;
 }
 
-// ---------------------------------------------------------------------------
-// Evaluation-order proof. One module-private group of helpers, read on the
-// live tree at decision time, shared by the literal, alias, array and typeof
-// sites. A statement list is identified by its owner node and key: the body
-// of a Program, BlockStatement or StaticBlock, or one SwitchCase consequent.
-// ---------------------------------------------------------------------------
+// Evaluation-order proof. One module-private group of helpers, read on the live tree at decision time, shared by the
+// literal, alias, array and typeof sites. A statement list is identified by its owner node and key: the body of a
+// Program, BlockStatement or StaticBlock, or one SwitchCase consequent.
 
 type StatementList = { node: t.Node; key: "body" | "consequent" };
 
@@ -288,11 +619,8 @@ function indexIn(list: StatementList, node: t.Node): number {
   return ((list.node as any)[list.key] as t.Node[]).indexOf(node);
 }
 
-/**
- * Where a function declaration is created: the start of the nearest container
- * that holds a statement list (block, function body, StaticBlock or Program),
- * or the whole switch statement when it sits in a case.
- */
+/** Where a function declaration is created: the start of the nearest container that holds a statement list (block, function
+ *  body, StaticBlock or Program), or the whole switch statement when it sits in a case. */
 function creationContainer(declaration: any): any {
   for (let p = declaration.parentPath; p; p = p.parentPath) {
     if (p.isProgram() || p.isBlockStatement() || p.isStaticBlock()) return p;
@@ -301,11 +629,8 @@ function creationContainer(declaration: any): any {
   return null;
 }
 
-/**
- * Upward walk from a site. Leaving a function declaration moves the walk to
- * its creation container (reported with `via`, the declaration left); every
- * other node, including function and class expressions, is walked through.
- */
+/** Upward walk from a site. Leaving a function declaration moves the walk to its creation container (reported with `via`,
+ *  the declaration left); every other node, including function and class expressions, is walked through. */
 function* evaluationAncestors(site: any): Generator<{ path: any; via: any }> {
   let p = site;
   let via: any = null;
@@ -394,14 +719,9 @@ function inertDeclarator(declarator: any, facts: RuntimeNameFacts): boolean {
   return declarator.get("id").isIdentifier() && (!declarator.node.init || inertLiteral(declarator.get("init"), facts));
 }
 
-/**
- * Reading the binding at `site` can neither run code nor throw: a var or
- * function declaration outside a script's global scope, a parameter read in
- * its function's body, a catch parameter read in its catch body, or the own
- * name of a function expression. Lexical, class and import bindings can be
- * read before they are initialized; script-level names are global object
- * properties.
- */
+/** Reading the binding at `site` can neither run code nor throw: a var or function declaration outside a script's global scope,
+ *  a parameter read in its function's body, a catch parameter read in its catch body, or the own name of a function expression.
+ *  Lexical, class and import bindings can be read before initialization; script-level names are global object properties. */
 function readRunsNoCode(binding: any, site: any, script: boolean): boolean {
   if (binding.path.isCatchClause()) return within(site, binding.path.node.body);
   if (binding.kind === "var") return !scriptGlobalVar(binding, script);
@@ -441,11 +761,8 @@ function inertElement(element: any, list: StatementList, facts: RuntimeNameFacts
     && !declarators.some((d: any) => scriptGlobalWrite(d, script));
 }
 
-/**
- * Reached through a direct, unexported function declaration of the list, and
- * nothing from the start of the list until the declaration completes can run
- * user code or complete abruptly.
- */
+/** Reached through a direct, unexported function declaration of the list, and nothing from the start of the list until the
+ *  declaration completes can run user code or complete abruptly. */
 function inertPrefix(via: any, statement: any, declaration: any, list: StatementList, facts: RuntimeNameFacts, script: boolean): boolean {
   if (list.key !== "body" || !inList(via, list)) return false;
   const elements = (list.node as any)[list.key] as t.Node[];
@@ -476,14 +793,9 @@ function inForAfterInit(site: any, declarator: any): boolean {
   return false;
 }
 
-/**
- * The order predicate: `site` evaluates after the evaluation of `declaration`
- * (a VariableDeclarator, or a ClassDeclaration alias target) has completed,
- * because it is anchored in a later statement of the declaration's list, lies
- * in a later declarator, is reached through a hoisted reader after an inert
- * prefix, or follows a for-statement init; with `sequentialOnly`, by the first
- * two alone. Anything else is not a proof.
- */
+/** The order predicate: `site` evaluates after the evaluation of `declaration` (a VariableDeclarator, or a ClassDeclaration alias
+ *  target) has completed: it is anchored in a later statement of the declaration's list, lies in a later declarator, is reached
+ *  through a hoisted reader after an inert prefix, or follows a for-statement init; with `sequentialOnly`, by the first two alone. */
 function evaluatesAfter(site: any, declaration: any, facts: RuntimeNameFacts, script: boolean, sequentialOnly = false): boolean {
   const declarator = declaration.isVariableDeclarator();
   if (!sequentialOnly && declarator && inForAfterInit(site, declaration)) return true;

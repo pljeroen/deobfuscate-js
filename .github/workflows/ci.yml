@@ -25,3 +25,28 @@ jobs:
       - run: npm ci
 
       - run: npm test
+
+      - name: Verify constant-propagation CI assertions and parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          running_version="$(node --version)"
+          [[ "${running_version}" == v${{ matrix.node-version }}.* ]]
+          evidence_dir="${RUNNER_TEMP}/constant-propagation-ci"
+          mkdir -p "${evidence_dir}"
+          current_output="${evidence_dir}/node-${{ matrix.node-version }}-assertions.jsonl"
+          node --import tsx scripts/verify/const-propagate-correctness-ci.mts ci-job \
+            --manifest scripts/verify/const-propagate-correctness-ci.cases.json \
+            --output "${current_output}"
+          required_digest="$(sha256sum scripts/verify/const-propagate-correctness-ci.cases.json)"
+          inventory_digest="$(sha256sum "${current_output}")"
+          required_digest="${required_digest%% *}"
+          inventory_digest="${inventory_digest%% *}"
+          parity_manifest="${evidence_dir}/parity.json"
+          echo "{\"required_manifest_path\":\"${GITHUB_WORKSPACE}/scripts/verify/const-propagate-correctness-ci.cases.json\",\"required_manifest_sha256\":\"${required_digest}\",\"node_major\":${{ matrix.node-version }},\"artifact_path\":\"${current_output}\",\"artifact_sha256\":\"${inventory_digest}\"}" > "${parity_manifest}"
+          node --import tsx scripts/verify/const-propagate-correctness-ci.mts ci-parity \
+            --manifest "${parity_manifest}"
+          echo "##[group]Node ${{ matrix.node-version }} constant-propagation assertion evidence"
+          cat "${current_output}"
+          echo "##[endgroup]"
+          echo "inventory-sha256 ${inventory_digest}"
