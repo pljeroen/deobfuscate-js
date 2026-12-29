@@ -15,6 +15,8 @@ npm run deobfuscate -- --unsafe path/to/input.js  # enable string-array resoluti
 
 By default, only safe passes run. The `--unsafe` flag enables the string-array pass, which executes untrusted code in a V8 isolate sandbox.
 
+> **Check the output before you rely on it.** Exit status 0 means that a complete output was written, not that it behaves exactly like the input. In known cases the output can give a different result, throw an error or hang, sometimes without a warning. This mostly concerns samples obfuscated with `selfDefending` or `debugProtection`, and code with unusual scoping or array changes.
+
 > **Warning:** The `--unsafe` flag executes sample code inside a V8 isolate. This reduces host exposure but is not intended as a hardened malware sandbox. Use only on samples you trust.
 
 ### Refusals and exit status
@@ -253,9 +255,9 @@ Before returning formatted text, the pass verifies that it is the same program a
 
 ## Stability Guarantees
 
-- **Safe passes never execute code.** They operate purely on the AST and are always semantic-preserving.
+- **Safe passes never execute code.** They operate purely on the AST and are designed to preserve behavior, but known defects can still change it. "Safe" means that no sample code is executed.
 - **Unsafe passes may skip on errors.** If sandbox execution times out, runs out of memory, or produces invalid output, the pass is skipped and the AST is returned unchanged.
-- **Correctness over aggression.** The tool prefers leaving code untransformed over applying a transformation that might change runtime behavior. When in doubt, it does nothing.
+- **Correctness over aggression.** The tool aims to leave code untransformed when a transformation might change runtime behavior. This is a design goal, not a guarantee.
 - **Formatting is checked before use.** The format pass changes only whitespace and line breaks between tokens. If matching syntax trees, comments, and tokens cannot establish that its output is the same program, the AST-phase layout is kept and reporting interfaces emit `format: output left unformatted: <reason>`.
 
 ## Additional Features
@@ -333,7 +335,7 @@ Per-transformation breakdown (single):
 | self-defending | 100.0 | 100.0 | 47.3 | 69.8 | 79.3 |
 | string-obfuscation | 100.0 | 100.0 | 69.2 | 68.5 | 84.4 |
 
-100% syntax validity and 100% execution correctness across all transformations.
+These scores are from March 2026, with `--unsafe`. For control-flow-flattening, debug-protection and self-defending they were measured on output that differs from what the command line tool writes, so those rows, the single average and the combined score do not describe the current tool. A new evaluation is planned. The benchmark programs do not cover every kind of input.
 
 ### Minified JavaScript
 
