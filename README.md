@@ -19,6 +19,8 @@ By default, only safe passes run. The `--unsafe` flag enables the string-array p
 
 > **Warning:** The `--unsafe` flag executes sample code inside a V8 isolate. This reduces host exposure but is not intended as a hardened malware sandbox. Use only on samples you trust.
 
+> **Known issue:** code protected with the obfuscator's self-defending option can hang after processing, because the tool changes the layout that code checks. A fix is in progress.
+
 ### Refusals and exit status
 
 The CLI exits with status 0 only after it has written the complete output. In each of the cases below it refuses instead: it prints one `ERROR:` line as the last line on stderr, naming the affected path and, for operating-system errors, the error code (such as `ENOENT` or `EACCES`), and exits with status 1. These refusals are decided before the output is opened, so no output is written and an existing output file keeps its contents:
